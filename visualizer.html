@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Breakout Strategy Visualizer</title>
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- TradingView Lightweight Charts CDN (pinned to 4.1.1 to support addCandlestickSeries API) -->
+    <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+    <style>
+        :root {
+            --bg-color: #0d1117;
+            --card-bg: #161b22;
+            --border-color: #30363d;
+            --text-color: #c9d1d9;
+            --text-muted: #8b949e;
+            --accent-blue: #58a6ff;
+            --accent-green: #2ea043;
+            --accent-red: #da3633;
+            --accent-yellow: #d29922;
+            --hover-bg: #21262d;
+            --selected-bg: #1f6feb33;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        header {
+            background-color: var(--card-bg);
+            border-bottom: 1px solid var(--border-color);
+            padding: 12px 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            height: 64px;
+            z-index: 10;
+        }
+
+        .header-title {
+            font-size: 18px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .header-title span {
+            color: var(--accent-blue);
+        }
+
+        .controls {
+            display: flex;
+            gap: 16px;
+            align-items: center;
+        }
+
+        .control-group {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .control-group label {
+            font-size: 13px;
+            color: var(--text-muted);
+            font-weight: 500;
+        }
+
+        select {
+            background-color: var(--bg-color);
+            border: 1px solid var(--border-color);
+            color: var(--text-color);
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        select:focus {
+            border-color: var(--accent-blue);
+        }
+
+        .main-container {
+            display: flex;
+            flex: 1;
+            height: calc(100vh - 64px);
+            overflow: hidden;
+        }
+
+        .sidebar {
+            width: 380px;
+            border-right: 1px solid var(--border-color);
+            background-color: var(--card-bg);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .metrics-panel {
+            padding: 16px;
+            border-bottom: 1px solid var(--border-color);
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 12px;
+        }
+
+        .metric-card {
+            background-color: var(--bg-color);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .metric-label {
+            font-size: 11px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 4px;
+        }
+
+        .metric-value {
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        .metric-value.positive {
+            color: var(--accent-green);
+        }
+
+        .metric-value.negative {
+            color: var(--accent-red);
+        }
+
+        .trades-panel {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .panel-header {
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .panel-title {
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        .trades-list-container {
+            flex: 1;
+            overflow-y: auto;
+        }
+
+        .trades-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+            text-align: left;
+        }
+
+        .trades-table th {
+            position: sticky;
+            top: 0;
+            background-color: var(--card-bg);
+            padding: 10px 12px;
+            color: var(--text-muted);
+            font-weight: 500;
+            border-bottom: 1px solid var(--border-color);
+            z-index: 1;
+        }
+
+        .trades-table td {
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border-color);
+            cursor: pointer;
+        }
+
+        .trades-table tr:hover td {
+            background-color: var(--hover-bg);
+        }
+
+        .trades-table tr.selected td {
+            background-color: var(--selected-bg);
+            border-bottom-color: var(--accent-blue);
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 10px;
+            font-weight: 600;
+        }
+
+        .badge.long {
+            background-color: rgba(46, 160, 67, 0.15);
+            color: var(--accent-green);
+        }
+
+        .badge.short {
+            background-color: rgba(218, 54, 51, 0.15);
+            color: var(--accent-red);
+        }
+
+        .chart-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            background-color: var(--bg-color);
+            overflow: hidden;
+        }
+
+        #price-chart-wrapper {
+            flex: 2;
+            border-bottom: 1px solid var(--border-color);
+            position: relative;
+            min-height: 300px;
+        }
+
+        #equity-chart-wrapper {
+            flex: 1;
+            position: relative;
+            min-height: 150px;
+        }
+
+        .chart-title {
+            position: absolute;
+            top: 12px;
+            left: 12px;
+            z-index: 5;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-color);
+            background-color: rgba(13, 17, 23, 0.7);
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid var(--border-color);
+            pointer-events: none;
+        }
+
+        /* Scrollbar styling */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: var(--bg-color);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--border-color);
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: var(--text-muted);
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="header-title">
+            <span>📊</span> ZL Breakout Strategy Visualizer
+        </div>
+        <div class="controls">
+            <div class="control-group">
+                <label for="symbol-select">Symbol</label>
+                <select id="symbol-select">
+                    <option value="ZL.c.0">ZL.c.0 (Front Month)</option>
+                    <option value="ZL.c.1">ZL.c.1 (Back Month)</option>
+                </select>
+            </div>
+            <div class="control-group">
+                <label for="strategy-select">Strategy</label>
+                <select id="strategy-select">
+                    <option value="max">Max Breakout (Standard)</option>
+                    <option value="max_unlimited">Max Breakout Unlimited</option>
+                </select>
+            </div>
+        </div>
+    </header>
+
+    <div class="main-container">
+        <div class="sidebar">
+            <div class="metrics-panel">
+                <div class="metric-card">
+                    <span class="metric-label">Total Net PnL</span>
+                    <span class="metric-value" id="metric-pnl">$0.00</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-label">Win Rate</span>
+                    <span class="metric-value" id="metric-winrate">0.00%</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-label">Total Trades</span>
+                    <span class="metric-value" id="metric-trades">0</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-label">Profit Factor</span>
+                    <span class="metric-value" id="metric-factor">0.00</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-label">Max Drawdown</span>
+                    <span class="metric-value" id="metric-drawdown" style="color: var(--accent-red);">$0.00</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-label">Sharpe Ratio</span>
+                    <span class="metric-value" id="metric-sharpe">0.00</span>
+                </div>
+            </div>
+
+            <div class="trades-panel">
+                <div class="panel-header">
+                    <span class="panel-title">Trades List</span>
+                </div>
+                <div class="trades-list-container">
+                    <table class="trades-table" id="trades-table">
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>Type</th>
+                                <th>Entry</th>
+                                <th>Exit</th>
+                                <th>PnL ($)</th>
+                            </tr>
+                        </thead>
+                        <tbody id="trades-tbody">
+                            <!-- Populated dynamically -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="chart-container">
+            <div id="price-chart-wrapper">
+                <div class="chart-title" id="price-chart-title">Price Candlesticks</div>
+            </div>
+            <div id="equity-chart-wrapper">
+                <div class="chart-title">Lot 1 Cumulative PnL Curve (USD)</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Global variables
+        let priceChart, equityChart;
+        let candlestickSeries, equitySeries;
+        let entryLineSeries, slLineSeries, tpLineSeries;
+        
+        let dailyData = [];
+        let tradesData = [];
+        let performanceMetrics = {};
+
+        // Initialize charts
+        function initCharts() {
+            const priceWrapper = document.getElementById('price-chart-wrapper');
+            const equityWrapper = document.getElementById('equity-chart-wrapper');
+
+            // 1. Price Chart
+            priceChart = LightweightCharts.createChart(priceWrapper, {
+                width: priceWrapper.clientWidth,
+                height: priceWrapper.clientHeight,
+                layout: {
+                    backgroundColor: '#0d1117',
+                    textColor: '#c9d1d9',
+                },
+                grid: {
+                    vertLines: { visible: false },
+                    horzLines: { visible: false },
+                },
+                crosshair: {
+                    mode: LightweightCharts.CrosshairMode.Normal,
+                },
+                rightPriceScale: {
+                    borderColor: '#30363d',
+                },
+                timeScale: {
+                    borderColor: '#30363d',
+                    rightOffset: 15,
+                    barSpacing: 6,
+                },
+            });
+
+            candlestickSeries = priceChart.addCandlestickSeries({
+                upColor: '#26a69a',
+                downColor: '#ef5350',
+                borderVisible: false,
+                wickUpColor: '#26a69a',
+                wickDownColor: '#ef5350',
+            });
+
+            // Add series for displaying current trade levels
+            entryLineSeries = priceChart.addLineSeries({
+                color: '#58a6ff',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                title: 'Entry',
+            });
+
+            slLineSeries = priceChart.addLineSeries({
+                color: '#f85149',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.Dotted,
+                title: 'Stop Loss',
+            });
+
+            tpLineSeries = priceChart.addLineSeries({
+                color: '#3fb950',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.Solid,
+                title: 'Take Profit',
+            });
+
+            // 2. Equity Chart
+            equityChart = LightweightCharts.createChart(equityWrapper, {
+                width: equityWrapper.clientWidth,
+                height: equityWrapper.clientHeight,
+                layout: {
+                    backgroundColor: '#0d1117',
+                    textColor: '#c9d1d9',
+                },
+                grid: {
+                    vertLines: { visible: false },
+                    horzLines: { visible: false },
+                },
+                rightPriceScale: {
+                    borderColor: '#30363d',
+                },
+                timeScale: {
+                    borderColor: '#30363d',
+                },
+            });
+
+            // Create an HTML tooltip for showing OHLC + Volume on hover
+            const tooltip = document.createElement('div');
+            tooltip.className = 'chart-tooltip';
+            tooltip.style.cssText = `
+                position: absolute;
+                display: none;
+                pointer-events: none;
+                background: rgba(13,17,23,0.9);
+                color: #c9d1d9;
+                border: 1px solid #30363d;
+                padding: 8px 10px;
+                border-radius: 6px;
+                font-size: 12px;
+                z-index: 20;
+            `;
+            priceWrapper.appendChild(tooltip);
+
+            // Show OHLC+Volume when hovering the chart
+            priceChart.subscribeCrosshairMove(param => {
+                if (!param || !param.time) {
+                    tooltip.style.display = 'none';
+                    return;
+                }
+
+                // Normalize time (businessDay or timestamp) to YYYY-MM-DD string
+                let t;
+                if (typeof param.time === 'object') {
+                    if (param.time.businessDay) {
+                        const bd = param.time.businessDay;
+                        const mm = String(bd.month).padStart(2, '0');
+                        const dd = String(bd.day).padStart(2, '0');
+                        t = `${bd.year}-${mm}-${dd}`;
+                    } else if (param.time.timestamp) {
+                        const dt = new Date(param.time.timestamp * 1000);
+                        t = dt.toISOString().split('T')[0];
+                    }
+                } else {
+                    t = String(param.time);
+                }
+
+                const bar = dailyData.find(d => d.time === t);
+                if (!bar) {
+                    tooltip.style.display = 'none';
+                    return;
+                }
+
+                // Position tooltip near the mouse
+                const coords = param.point;
+                if (!coords) {
+                    tooltip.style.display = 'none';
+                    return;
+                }
+
+                tooltip.style.left = (coords.x + 12) + 'px';
+                tooltip.style.top = (coords.y + 12) + 'px';
+                tooltip.style.display = 'block';
+
+                // Find any trades that have entry or exit on this bar date
+                const entryTrades = tradesData.filter(t => t.entry_time && String(t.entry_time).split('T')[0] === String(bar.time));
+                const exitTrades = tradesData.filter(t => t.exit_time && String(t.exit_time).split('T')[0] === String(bar.time));
+
+                let tradeInfoHtml = '';
+                if (entryTrades.length > 0) {
+                    tradeInfoHtml += `<div style="margin-top:8px;font-weight:700;color:#58a6ff;letter-spacing:0.5px;">1m Entry Times</div>`;
+                    entryTrades.forEach((t, i) => {
+                        tradeInfoHtml += `<div style="font-size:12px;margin-top:4px;color:#c9d1d9;">${t.position} entry ${i+1}: <strong>${t.entry_time}</strong> @ <strong>${Number(t.entry_price).toFixed(2)}</strong></div>`;
+                    });
+                }
+                if (exitTrades.length > 0) {
+                    tradeInfoHtml += `<div style="margin-top:8px;font-weight:700;color:#d29922;letter-spacing:0.5px;">1m Exit Times</div>`;
+                    exitTrades.forEach((t, i) => {
+                        tradeInfoHtml += `<div style="font-size:12px;margin-top:4px;color:#c9d1d9;">${t.position} exit ${i+1}: <strong>${t.exit_time}</strong> @ <strong>${Number(t.exit_price).toFixed(2)}</strong></div>`;
+                    });
+                }
+
+                tooltip.innerHTML = `
+                    <div style="font-weight:700;margin-bottom:8px;color:#58a6ff;">${bar.time}</div>
+                    <div style="font-size:12px;">O: <strong>${bar.open}</strong></div>
+                    <div style="font-size:12px;">H: <strong>${bar.high}</strong></div>
+                    <div style="font-size:12px;">L: <strong>${bar.low}</strong></div>
+                    <div style="font-size:12px;">C: <strong>${bar.close}</strong></div>
+                    <div style="font-size:12px;">Volume: <strong>${bar.volume.toLocaleString()}</strong></div>
+                    ${tradeInfoHtml}
+                `;
+            });
+
+            equitySeries = equityChart.addAreaSeries({
+                topColor: 'rgba(88, 166, 255, 0.4)',
+                bottomColor: 'rgba(88, 166, 255, 0.0)',
+                lineColor: '#58a6ff',
+                lineWidth: 2,
+            });
+
+            // Keep time scales in sync
+            priceChart.timeScale().subscribeVisibleTimeRangeChange(range => {
+                try {
+                    if (range && range.from != null && range.to != null) {
+                        equityChart.timeScale().setVisibleRange(range);
+                    }
+                } catch (e) {
+                    console.warn('Skipped syncing time range to equityChart:', e);
+                }
+            });
+            equityChart.timeScale().subscribeVisibleTimeRangeChange(range => {
+                try {
+                    if (range && range.from != null && range.to != null) {
+                        priceChart.timeScale().setVisibleRange(range);
+                    }
+                } catch (e) {
+                    console.warn('Skipped syncing time range to priceChart:', e);
+                }
+            });
+
+            // Handle resize
+            window.addEventListener('resize', () => {
+                priceChart.resize(priceWrapper.clientWidth, priceWrapper.clientHeight);
+                equityChart.resize(equityWrapper.clientWidth, equityWrapper.clientHeight);
+            });
+        }
+
+        // CSV parsing helper
+        function parseCSV(text) {
+            const lines = text.trim().split('\n');
+            const headers = lines[0].replace(/\r/g, '').split(',');
+            return lines.slice(1).map(line => {
+                const values = line.replace(/\r/g, '').split(',');
+                const obj = {};
+                headers.forEach((header, index) => {
+                    let val = values[index];
+                    if (val === undefined) val = '';
+                    // Convert to number if numeric
+                    if (!isNaN(val) && val.trim() !== '') {
+                        obj[header] = Number(val);
+                    } else {
+                        obj[header] = val;
+                    }
+                });
+                return obj;
+            });
+        }
+
+        // Load files and refresh UI
+        async function loadData() {
+            const symbol = document.getElementById('symbol-select').value;
+            const strategy = document.getElementById('strategy-select').value;
+            
+            document.getElementById('price-chart-title').innerText = `${symbol} Candlesticks (${strategy.toUpperCase()} Breakout)`;
+
+            try {
+                // Clear previous line values
+                entryLineSeries.setData([]);
+                slLineSeries.setData([]);
+                tpLineSeries.setData([]);
+
+                // 1. Fetch Daily Candles
+                const dailyRes = await fetch(`${symbol}_daily.csv`);
+                const dailyText = await dailyRes.text();
+                const dailyRaw = parseCSV(dailyText);
+                
+                dailyData = dailyRaw.map(row => ({
+                    time: row.trading_day,
+                    open: row.open,
+                    high: row.high,
+                    low: row.low,
+                    close: row.close,
+                    volume: row.volume
+                })).sort((a, b) => (a.time > b.time ? 1 : -1));
+
+                candlestickSeries.setData(dailyData);
+
+                // 2. Fetch Trades
+                const tradesRes = await fetch(`${symbol}_trades_${strategy}.csv`);
+                const tradesText = await tradesRes.text();
+                tradesData = parseCSV(tradesText).sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
+                console.log('Loaded trades:', tradesData.length, 'first:', tradesData[0]);
+
+                // 3. Fetch Financial Performance Metrics
+                const perfRes = await fetch('ZL_financial_performance.csv');
+                const perfText = await perfRes.text();
+                const perfRaw = parseCSV(perfText);
+                
+                // Find matching row for the selected strategy
+                const stratDisplay = strategy === 'max' ? 'Max Breakout' : 'Max Breakout Unlimited';
+                const metricsRow = perfRaw.find(r => r.Symbol === symbol && r.Strategy === stratDisplay);
+                
+                if (metricsRow) {
+                    performanceMetrics = metricsRow;
+                } else {
+                    performanceMetrics = {
+                        'Total Net PnL (USD)': 0,
+                        'Trade Win Rate %': 0,
+                        'Total Unique Trades': 0,
+                        'Lot1 Profit Factor': 0,
+                        'Lot1 Max Drawdown (USD)': 0,
+                        'Daily Sharpe Ratio (Annualized)': 0
+                    };
+                }
+                updateSummaryPanel();
+
+                // Update Trades Table
+                populateTradesTable();
+
+                // Generate and Set Equity Curve
+                generateEquityCurve();
+
+                // Add Trade Entry Markers on Chart
+                addTradeMarkers();
+
+            } catch (err) {
+                console.error("Error loading CSV files: ", err);
+                alert("Failed to load backtest data files. Make sure the CSV files are present in the server directory.");
+            }
+        }
+
+        function updateSummaryPanel() {
+            const formatCurrency = (val) => {
+                const num = Number(val);
+                return (num >= 0 ? '' : '-') + '$' + Math.abs(num).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+            };
+
+            const pnlVal = performanceMetrics['Total Net PnL (USD)'];
+            const pnlEl = document.getElementById('metric-pnl');
+            pnlEl.innerText = formatCurrency(pnlVal);
+            pnlEl.className = 'metric-value ' + (pnlVal >= 0 ? 'positive' : 'negative');
+
+            document.getElementById('metric-winrate').innerText = performanceMetrics['Trade Win Rate %'] + '%';
+            document.getElementById('metric-trades').innerText = performanceMetrics['Total Unique Trades'];
+            document.getElementById('metric-factor').innerText = performanceMetrics['Lot1 Profit Factor'];
+            document.getElementById('metric-drawdown').innerText = formatCurrency(performanceMetrics['Lot1 Max Drawdown (USD)']);
+            document.getElementById('metric-sharpe').innerText = performanceMetrics['Daily Sharpe Ratio (Annualized)'];
+        }
+
+        function populateTradesTable() {
+            const tbody = document.getElementById('trades-tbody');
+            tbody.innerHTML = '';
+
+                tradesData.forEach((trade, idx) => {
+                const tr = document.createElement('tr');
+                tr.dataset.idx = idx;
+                
+                const profitUSD = trade.profit * 600.0;
+                const profitClass = profitUSD >= 0 ? 'positive' : 'negative';
+                const pnlText = (profitUSD >= 0 ? '+' : '') + profitUSD.toFixed(2);
+                
+                const typeBadge = `<span class="badge ${trade.position.toLowerCase()}">${trade.position}</span>`;
+                const entryDisplay = trade.entry_time ? trade.entry_time.replace('T',' ').replace('Z','') : '';
+                const exitDisplay = trade.exit_time ? trade.exit_time.replace('T',' ').replace('Z','') : '';
+                
+                tr.innerHTML = `
+                    <td>${entryDisplay}</td>
+                    <td>${typeBadge}</td>
+                    <td>${Number(trade.entry_price).toFixed(2)}</td>
+                    <td>${Number(trade.exit_price).toFixed(2)}</td>
+                    <td class="${profitClass}" style="font-weight: 500;">${pnlText}</td>
+                `;
+
+                tr.addEventListener('click', () => handleTradeClick(idx, tr));
+                tbody.appendChild(tr);
+            });
+        }
+
+        function generateEquityCurve() {
+            let cumPnL = 0;
+            const equityPoints = [];
+            
+            // Add a starting point
+            if (dailyData.length > 0) {
+                equityPoints.push({
+                    time: dailyData[0].time,
+                    value: 0
+                });
+            }
+
+            // Standard CBOT Soybean Oil contract details:
+            // 1 point (1.00 in price) = 100 ticks = $600 USD.
+            const multiplier = 600.0;
+
+            tradesData.forEach(trade => {
+                cumPnL += trade.profit * multiplier;
+                const t = trade.exit_time ? String(trade.exit_time).split('T')[0] : null;
+                if (t) {
+                    equityPoints.push({ time: t, value: cumPnL });
+                }
+            });
+
+            // Sort by time
+            equityPoints.sort((a, b) => (a.time > b.time ? 1 : -1));
+
+            // Fill intermediate days so the area chart fills nicely across time
+            const filledEquityPoints = [];
+            let currentEquity = 0;
+            let tradeIdx = 0;
+
+            dailyData.forEach(day => {
+                // Find if any trades exited on or before this day (compare by UTC calendar date)
+                while (tradeIdx < tradesData.length) {
+                    const tExit = tradesData[tradeIdx].exit_time ? String(tradesData[tradeIdx].exit_time).split('T')[0] : null;
+                    if (tExit && tExit <= day.time) {
+                        currentEquity += tradesData[tradeIdx].profit * multiplier;
+                        tradeIdx++;
+                        continue;
+                    }
+                    break;
+                }
+                filledEquityPoints.push({
+                    time: day.time,
+                    value: currentEquity
+                });
+            });
+
+            equitySeries.setData(filledEquityPoints);
+        }
+
+        function addTradeMarkers() {
+            const markers = [];
+            let validMarkerCount = 0;
+            tradesData.forEach(trade => {
+                const isLong = trade.position === 'Long';
+                const profitUSD = trade.profit * 600.0;
+                const entryDate = trade.entry_time ? String(trade.entry_time).split('T')[0] : null;
+                if (entryDate) {
+                    markers.push({
+                        time: entryDate,
+                        position: isLong ? 'belowBar' : 'aboveBar',
+                        color: isLong ? '#2ea043' : '#da3633',
+                        shape: isLong ? 'arrowUp' : 'arrowDown',
+                        text: `${trade.position} @ ${Number(trade.entry_price).toFixed(2)}`
+                    });
+                    validMarkerCount++;
+                }
+
+                // Exit marker (use circle) with PnL label
+                const exitDate = trade.exit_time ? String(trade.exit_time).split('T')[0] : null;
+                if (exitDate) {
+                    const exitColor = profitUSD >= 0 ? '#58a6ff' : '#f85149';
+                    const pnlLabel = `${profitUSD >= 0 ? '+' : ''}${profitUSD.toFixed(2)}`;
+                    markers.push({
+                        time: exitDate,
+                        position: isLong ? 'aboveBar' : 'belowBar',
+                        color: exitColor,
+                        shape: 'circle',
+                        text: `Exit ${Number(trade.exit_price).toFixed(2)} (${pnlLabel})`
+                    });
+                    validMarkerCount++;
+                }
+            });
+
+            console.log('Markers generated:', markers.length, 'valid:', validMarkerCount);
+
+            candlestickSeries.setMarkers(markers);
+        }
+
+        function handleTradeClick(idx, trElement) {
+            // Remove previous selection
+            const selectedRow = document.querySelector('.trades-table tr.selected');
+            if (selectedRow) selectedRow.classList.remove('selected');
+            
+            // Highlight row
+            trElement.classList.add('selected');
+
+            const trade = tradesData[idx];
+            
+            // Standard risk-reward: TP distance = SL distance
+            const isLong = trade.position === 'Long';
+            const multiplier = 600.0;
+
+            // Find previous 3 days bounds to reconstruct SL/TP lines
+            const entryDate = trade.entry_time ? String(trade.entry_time).split('T')[0] : null;
+            const entryIdx = entryDate ? dailyData.findIndex(d => d.time === entryDate) : -1;
+            
+            if (entryIdx === -1) return;
+            
+            // Reconstruct trade metrics
+            const exitDate = trade.exit_time ? String(trade.exit_time).split('T')[0] : null;
+            const exitIdx = exitDate ? dailyData.findIndex(d => d.time === exitDate) : -1;
+
+            // Re-draw finite trade lines for Entry, SL, TP
+            const entryLineData = [];
+            const slLineData = [];
+            const tpLineData = [];
+
+            // Calculate SL and TP levels from logs or re-derived values
+            const entryPrice = trade.entry_price;
+            const exitPrice = trade.exit_price;
+            
+            let slPrice, tpPrice;
+            if (trade.exit_reason === 'SL') {
+                slPrice = exitPrice;
+                const risk = Math.abs(entryPrice - slPrice);
+                tpPrice = isLong ? entryPrice + risk : entryPrice - risk;
+            } else if (trade.exit_reason === 'TP') {
+                tpPrice = exitPrice;
+                const reward = Math.abs(tpPrice - entryPrice);
+                slPrice = isLong ? entryPrice - reward : entryPrice + reward;
+            } else {
+                // Approximate if not clear
+                slPrice = isLong ? entryPrice * 0.95 : entryPrice * 1.05;
+                tpPrice = isLong ? entryPrice * 1.05 : entryPrice * 0.95;
+            }
+
+            // Fill lines for all intermediate trading days during the trade
+            const startLineIdx = Math.max(0, entryIdx);
+            const endLineIdx = exitIdx !== -1 ? exitIdx : dailyData.length - 1;
+
+            for (let i = startLineIdx; i <= endLineIdx; i++) {
+                const t = dailyData[i].time;
+                entryLineData.push({ time: t, value: entryPrice });
+                slLineData.push({ time: t, value: slPrice });
+                tpLineData.push({ time: t, value: tpPrice });
+            }
+
+            entryLineSeries.setData(entryLineData);
+            slLineSeries.setData(slLineData);
+            tpLineSeries.setData(tpLineData);
+
+            // Zoom the chart to focus on this trade window
+            const fromIdx = Math.max(0, entryIdx - 15);
+            const toIdx = Math.min(dailyData.length - 1, (exitIdx !== -1 ? exitIdx : entryIdx) + 15);
+            
+            priceChart.timeScale().setVisibleRange({
+                from: dailyData[fromIdx].time,
+                to: dailyData[toIdx].time
+            });
+        }
+
+        // Initialize UI controls
+        function initControls() {
+            document.getElementById('symbol-select').addEventListener('change', loadData);
+            document.getElementById('strategy-select').addEventListener('change', loadData);
+        }
+
+        // Setup
+        window.addEventListener('load', () => {
+            initCharts();
+            initControls();
+            loadData();
+        });
+    </script>
+</body>
+</html>
