@@ -33,6 +33,18 @@ def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url="http://local
     df_filtered = df[df['trading_day_mapped'] == t_day.date()].sort_values('ts')
     return df_filtered
 
+def compute_vwap(df_1m):
+    if df_1m is None or df_1m.empty:
+        return df_1m
+    df = df_1m.copy()
+    df['typical_price'] = (df['high'] + df['low'] + df['close']) / 3.0
+    df['price_volume'] = df['typical_price'] * df['volume']
+    df['cum_price_volume'] = df['price_volume'].cumsum()
+    df['cum_volume'] = df['volume'].cumsum()
+    df['vwap'] = df['cum_price_volume'] / df['cum_volume']
+    return df
+
+
 def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger=None, long_sl=None, short_sl=None, df_1m=None):
     if df_1m is None or df_1m.empty:
         df_1m = fetch_1m_data_for_trading_day(symbol, trading_day)
@@ -40,40 +52,58 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
     if df_1m.empty:
         return None
         
+    df_1m = compute_vwap(df_1m)
     position = None
     entry_price = None
     entry_time = None
     exit_price = None
     exit_time = None
     exit_reason = None
-    
+
+    # Two-step entry:
+    #   Step 1 - Signal: the live price breaches the daily breakout trigger level.
+    #   Step 2 - Entry : AFTER the signal is generated, the current live price breaches
+    #            the 1-minute VWAP (long -> price crosses above VWAP, short -> below).
+    # A signal, once generated, stays active for the rest of the trading day.
+    long_signal = False
+    short_signal = False
+
     for idx, row in df_1m.iterrows():
         m_open = row['open']
         m_high = row['high']
         m_low = row['low']
         m_close = row['close']
+        m_vwap = row['vwap']
         m_ts = row['ts']
-        
+
         if position is None:
-            long_broken = long_trigger is not None and m_high > long_trigger
-            short_broken = short_trigger is not None and m_low < short_trigger
-            
+            # Step 1: signal generation - live price breaches the breakout trigger.
+            if long_trigger is not None and m_high > long_trigger:
+                long_signal = True
+            if short_trigger is not None and m_low < short_trigger:
+                short_signal = True
+
+            # Step 2: entry taken only after the signal, when the live price breaches
+            # the 1-minute VWAP (long -> high crosses above VWAP, short -> low crosses
+            # below VWAP). Entry fills at the VWAP breach level.
+            long_broken = long_signal and m_high > m_vwap
+            short_broken = short_signal and m_low < m_vwap
+
             if long_broken and short_broken:
-                if long_trigger is not None and short_trigger is not None and abs(m_open - long_trigger) < abs(m_open - short_trigger):
+                # A bar can straddle VWAP; take the side with the larger breach.
+                if (m_high - m_vwap) >= (m_vwap - m_low):
                     position = 'Long'
-                    entry_price = max(m_open, long_trigger)
-                    entry_time = m_ts
                 else:
                     position = 'Short'
-                    entry_price = min(m_open, short_trigger)
-                    entry_time = m_ts
+                entry_price = m_vwap
+                entry_time = m_ts
             elif long_broken:
                 position = 'Long'
-                entry_price = max(m_open, long_trigger)
+                entry_price = m_vwap
                 entry_time = m_ts
             elif short_broken:
                 position = 'Short'
-                entry_price = min(m_open, short_trigger)
+                entry_price = m_vwap
                 entry_time = m_ts
                 
             # If we just entered, check if the same minute bar hits SL
@@ -145,190 +175,11 @@ def resolve_exit_day(position, entry_price, sl, date, symbol):
                 
     return sl, None, 'SL'
 
-def run_backtest(df_daily, symbol, breakout_type='max'):
-    if breakout_type == 'max':
-        return run_backtest_single_position(df_daily, symbol)
-    elif breakout_type == 'max_unlimited':
+def run_backtest(df_daily, symbol, breakout_type='max_unlimited'):
+    if breakout_type == 'max_unlimited':
         return run_backtest_unlimited_positions(df_daily, symbol)
     else:
         raise ValueError(f"Unsupported breakout_type: {breakout_type}")
-
-
-def run_backtest_single_position(df_daily, symbol):
-    trades = []
-    current_trade = None
-    
-    for i in range(3, len(df_daily)):
-        row = df_daily.iloc[i]
-        date = row['trading_day']
-        d_open = row['open']
-        d_high = row['high']
-        d_low = row['low']
-        d_close = row['close']
-        
-        prev_rows = df_daily.iloc[i-3:i]
-        
-        long_trigger = prev_rows['high'].max()
-        short_trigger = prev_rows['low'].min()
-        long_sl = prev_rows['low'].min()
-        short_sl = prev_rows['high'].max()
-        
-        if current_trade is None:
-            # Check for entries
-            # Ensure we have non-zero risk: long_sl < long_trigger and short_sl > short_trigger
-            long_triggered = d_high > long_trigger and long_sl < long_trigger
-            short_triggered = d_low < short_trigger and short_sl > short_trigger
-            
-            if long_triggered and short_triggered:
-                res = resolve_same_day_trade(
-                    symbol=symbol,
-                    trading_day=date,
-                    long_trigger=long_trigger,
-                    short_trigger=short_trigger,
-                    long_sl=long_sl,
-                    short_sl=short_sl
-                )
-                if res is not None:
-                    if res['exit_price'] is not None:
-                        profit = (res['exit_price'] - res['entry_price']) if res['position'] == 'Long' else (res['entry_price'] - res['exit_price'])
-                        trades.append({
-                            'symbol': symbol,
-                            'position': res['position'],
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'exit_time': res['exit_time'],
-                            'exit_price': res['exit_price'],
-                            'exit_reason': res['exit_reason'],
-                            'profit': profit,
-                            'pnl': profit * 600.0,
-                            'duration_days': 0
-                        })
-                    else:
-                        current_trade = {
-                            'symbol': symbol,
-                            'position': res['position'],
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'sl': long_sl if res['position'] == 'Long' else short_sl
-                        }
-            elif long_triggered:
-                res = resolve_same_day_trade(
-                    symbol=symbol,
-                    trading_day=date,
-                    long_trigger=long_trigger,
-                    short_trigger=None,
-                    long_sl=long_sl,
-                    short_sl=None
-                )
-                if res is not None:
-                    if res['exit_price'] is not None:
-                        profit = res['exit_price'] - res['entry_price']
-                        trades.append({
-                            'symbol': symbol,
-                            'position': 'Long',
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'exit_time': res['exit_time'],
-                            'exit_price': res['exit_price'],
-                            'exit_reason': res['exit_reason'],
-                            'profit': profit,
-                            'pnl': profit * 600.0,
-                            'duration_days': 0
-                        })
-                    else:
-                        current_trade = {
-                            'symbol': symbol,
-                            'position': 'Long',
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'sl': long_sl
-                        }
-            elif short_triggered:
-                res = resolve_same_day_trade(
-                    symbol=symbol,
-                    trading_day=date,
-                    long_trigger=None,
-                    short_trigger=short_trigger,
-                    long_sl=None,
-                    short_sl=short_sl
-                )
-                if res is not None:
-                    if res['exit_price'] is not None:
-                        profit = res['entry_price'] - res['exit_price']
-                        trades.append({
-                            'symbol': symbol,
-                            'position': 'Short',
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'exit_time': res['exit_time'],
-                            'exit_price': res['exit_price'],
-                            'exit_reason': res['exit_reason'],
-                            'profit': profit,
-                            'pnl': profit * 600.0,
-                            'duration_days': 0
-                        })
-                    else:
-                        current_trade = {
-                            'symbol': symbol,
-                            'position': 'Short',
-                            'entry_time': res['entry_time'],
-                            'entry_price': res['entry_price'],
-                            'sl': short_sl
-                        }
-        else:
-            # Checking for exits on active trade
-            pos = current_trade['position']
-            entry_price = current_trade['entry_price']
-            sl = current_trade['sl']
-            
-            if pos == 'Long':
-                rolling_sl = prev_rows['low'].min()
-                sl = max(sl, rolling_sl)
-                current_trade['sl'] = sl
-                sl_hit = d_low <= sl
-                if sl_hit:
-                    exit_p, exit_t, reason = resolve_exit_day(pos, entry_price, sl, date, symbol)
-                    entry_dt = pd.to_datetime(current_trade['entry_time'])
-                    exit_dt = pd.to_datetime(exit_t) if exit_t is not None else pd.to_datetime(date)
-                    profit = exit_p - entry_price
-                    trades.append({
-                        'symbol': symbol,
-                        'position': 'Long',
-                        'entry_time': current_trade['entry_time'],
-                        'entry_price': entry_price,
-                        'exit_time': exit_t if exit_t is not None else None,
-                        'exit_price': exit_p,
-                        'exit_reason': reason,
-                        'profit': profit,
-                        'pnl': profit * 600.0,
-                        'duration_days': (exit_dt.date() - entry_dt.date()).days
-                    })
-                    current_trade = None
-            elif pos == 'Short':
-                rolling_sl = prev_rows['high'].max()
-                sl = min(sl, rolling_sl)
-                current_trade['sl'] = sl
-                sl_hit = d_high >= sl
-                if sl_hit:
-                    exit_p, exit_t, reason = resolve_exit_day(pos, entry_price, sl, date, symbol)
-                    entry_dt = pd.to_datetime(current_trade['entry_time'])
-                    exit_dt = pd.to_datetime(exit_t) if exit_t is not None else pd.to_datetime(date)
-                    profit = entry_price - exit_p
-                    trades.append({
-                        'symbol': symbol,
-                        'position': 'Short',
-                        'entry_time': current_trade['entry_time'],
-                        'entry_price': entry_price,
-                        'exit_time': exit_t if exit_t is not None else None,
-                        'exit_price': exit_p,
-                        'exit_reason': reason,
-                        'profit': profit,
-                        'pnl': profit * 600.0,
-                        'duration_days': (exit_dt.date() - entry_dt.date()).days
-                    })
-                    current_trade = None
-                    
-    return pd.DataFrame(trades)
 
 
 def run_backtest_unlimited_positions(df_daily, symbol):
@@ -438,7 +289,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': res['position'],
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
-                        'sl': long_sl if res['position'] == 'Long' else short_sl
+                        'sl': long_sl if res['position'] == 'Long' else short_sl,
+                        'entry_vwap': res['entry_price']
                     })
         elif long_triggered:
             res = resolve_same_day_trade(
@@ -470,13 +322,14 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Long',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
-                        'sl': long_sl
+                        'sl': long_sl,
+                        'entry_vwap': res['entry_price']
                     })
         elif short_triggered:
             res = resolve_same_day_trade(
                 symbol=symbol,
                 trading_day=date,
-                long_trigger=None,
+                long_trigger=long_trigger,
                 short_trigger=short_trigger,
                 long_sl=None,
                 short_sl=short_sl
@@ -502,7 +355,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Short',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
-                        'sl': short_sl
+                        'sl': short_sl,
+                        'entry_vwap': res['entry_price']
                     })
     return pd.DataFrame(trades)
 
@@ -565,7 +419,7 @@ def calculate_metrics(df_trades, start_date, end_date):
 
 def main():
     symbols = ['ZL.c.0', 'ZL.c.1']
-    breakout_types = ['max', 'max_unlimited']
+    breakout_types = ['max_unlimited']
     
     for sym in symbols:
         daily_file = f"{sym}_daily.csv"

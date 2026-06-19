@@ -77,9 +77,7 @@ def calculate_financial_performance(trades_file, symbol, strategy_name, start_da
 
 def main():
     configs = [
-        {'file': 'ZL.c.0_trades_max.csv', 'symbol': 'ZL.c.0', 'strategy': 'Max Breakout', 'daily_file': 'ZL.c.0_daily.csv'},
         {'file': 'ZL.c.0_trades_max_unlimited.csv', 'symbol': 'ZL.c.0', 'strategy': 'Max Breakout Unlimited', 'daily_file': 'ZL.c.0_daily.csv'},
-        {'file': 'ZL.c.1_trades_max.csv', 'symbol': 'ZL.c.1', 'strategy': 'Max Breakout', 'daily_file': 'ZL.c.1_daily.csv'},
         {'file': 'ZL.c.1_trades_max_unlimited.csv', 'symbol': 'ZL.c.1', 'strategy': 'Max Breakout Unlimited', 'daily_file': 'ZL.c.1_daily.csv'},
     ]
     

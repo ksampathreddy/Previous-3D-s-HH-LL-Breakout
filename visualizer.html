@@ -286,7 +286,7 @@
 <body>
     <header>
         <div class="header-title">
-            <span>📊</span> ZL Breakout Strategy Visualizer
+            <span>📊</span> ZL VWAP Breakout Strategy Visualizer
         </div>
         <div class="controls">
             <div class="control-group">
@@ -299,7 +299,6 @@
             <div class="control-group">
                 <label for="strategy-select">Strategy</label>
                 <select id="strategy-select">
-                    <option value="max">Max Breakout (Standard)</option>
                     <option value="max_unlimited">Max Breakout Unlimited</option>
                 </select>
             </div>
@@ -604,7 +603,7 @@
             const symbol = document.getElementById('symbol-select').value;
             const strategy = document.getElementById('strategy-select').value;
             
-            document.getElementById('price-chart-title').innerText = `${symbol} Candlesticks (${strategy.toUpperCase()} Breakout)`;
+            document.getElementById('price-chart-title').innerText = `${symbol} Candlesticks - ${strategy.toUpperCase()} (Entry: VWAP breach after signal)`;
 
             try {
                 // Clear previous line values
@@ -640,7 +639,7 @@
                 const perfRaw = parseCSV(perfText);
                 
                 // Find matching row for the selected strategy
-                const stratDisplay = strategy === 'max' ? 'Max Breakout' : 'Max Breakout Unlimited';
+                const stratDisplay = 'Max Breakout Unlimited';
                 const metricsRow = perfRaw.find(r => r.Symbol === symbol && r.Strategy === stratDisplay);
                 
                 if (metricsRow) {
