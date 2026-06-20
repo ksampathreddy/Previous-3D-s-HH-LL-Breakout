@@ -75,28 +75,43 @@ def calculate_financial_performance(trades_file, symbol, strategy_name, start_da
         'Average Duration (Days)': round(avg_duration_days, 2)
     }
 
-def main():
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+
+
+def build_and_save(results_dir=RESULTS_DIR):
+    """Rebuild the aggregated financial-performance table from the trade CSVs
+    found in results_dir and save it there. Returns the DataFrame."""
+    os.makedirs(results_dir, exist_ok=True)
     configs = [
-        {'file': 'ZL.c.0_trades_max_unlimited.csv', 'symbol': 'ZL.c.0', 'strategy': 'Max Breakout Unlimited', 'daily_file': 'ZL.c.0_daily.csv'},
-        {'file': 'ZL.c.1_trades_max_unlimited.csv', 'symbol': 'ZL.c.1', 'strategy': 'Max Breakout Unlimited', 'daily_file': 'ZL.c.1_daily.csv'},
+        {'symbol': 'ZL.c.0', 'strategy': 'Max Breakout Unlimited', 'bo': 'max_unlimited'},
+        {'symbol': 'ZL.c.1', 'strategy': 'Max Breakout Unlimited', 'bo': 'max_unlimited'},
     ]
-    
+
     results = []
     for conf in configs:
-        if os.path.exists(conf['daily_file']):
-            df_daily = pd.read_csv(conf['daily_file'])
+        trades_file = os.path.join(results_dir, f"{conf['symbol']}_trades_{conf['bo']}.csv")
+        daily_file = os.path.join(BASE_DIR, f"{conf['symbol']}_daily.csv")
+        if os.path.exists(trades_file) and os.path.exists(daily_file):
+            df_daily = pd.read_csv(daily_file)
             start_date = df_daily['trading_day'].min()
             end_date = df_daily['trading_day'].max()
-            res = calculate_financial_performance(conf['file'], conf['symbol'], conf['strategy'], start_date, end_date)
+            res = calculate_financial_performance(trades_file, conf['symbol'], conf['strategy'], start_date, end_date)
             if res is not None:
                 results.append(res)
-                
+
     df_results = pd.DataFrame(results)
-    output_file = 'ZL_financial_performance.csv'
+    output_file = os.path.join(results_dir, 'ZL_financial_performance.csv')
     df_results.to_csv(output_file, index=False)
-    print(f"Saved financial performance metrics to: {output_file}")
+    return df_results
+
+
+def main():
+    df_results = build_and_save()
+    print(f"Saved financial performance metrics to: {os.path.join(RESULTS_DIR, 'ZL_financial_performance.csv')}")
     print("\n--- Financial Performance Table ---")
     print(df_results.to_string(index=False))
+
 
 if __name__ == '__main__':
     main()

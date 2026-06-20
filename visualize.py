@@ -1,19 +1,152 @@
 import os
 import sys
+import json
 import webbrowser
 import http.server
 import socketserver
 import threading
 import time
+import urllib.parse
+from datetime import datetime
+
+import questdb_api
+import backtest_strategy
+import calculate_financial_metrics
 
 PORT = 8000
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+RESULTS_DIR = os.path.join(DIRECTORY, 'results')
+MANIFEST = os.path.join(RESULTS_DIR, 'runs.json')
+
+# ---- Background backtest job state ----
+RUN_STATE = {'status': 'idle', 'message': 'Ready', 'detail': None}
+RUN_LOCK = threading.Lock()
+MANIFEST_LOCK = threading.Lock()
+
+
+def _load_runs():
+    if not os.path.exists(MANIFEST):
+        return []
+    try:
+        with open(MANIFEST, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def _append_run(record):
+    """Append a run record to the manifest (newest entries kept at the front)."""
+    with MANIFEST_LOCK:
+        runs = _load_runs()
+        runs = [r for r in runs if r.get('run_id') != record.get('run_id') or r.get('symbol') != record.get('symbol')]
+        runs.insert(0, record)
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        with open(MANIFEST, 'w', encoding='utf-8') as f:
+            json.dump(runs, f, indent=2)
+
+
+def _run_backtest_job(symbol, strategy, start, end, lookback):
+    """Run a backtest for one symbol/strategy, compute its financial metrics,
+    and register it in the run manifest. Executed on a background thread."""
+    try:
+        RUN_STATE.update(status='running', message=f'Running backtest for {symbol}…', detail=None)
+        res = backtest_strategy.run_and_save(symbol, breakout_type=strategy,
+                                             start_date=start, end_date=end, lookback=lookback)
+        RUN_STATE.update(message=f'Computing performance metrics for {symbol}…')
+        metrics = calculate_financial_metrics.calculate_financial_performance(
+            os.path.join(RESULTS_DIR, res['trades_file']), symbol,
+            'Max Breakout Unlimited', res['start_date'], res['end_date']) or {}
+        record = {
+            **res,
+            'strategy': strategy,
+            'requested_start': start, 'requested_end': end,
+            'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'metrics': metrics,
+        }
+        _append_run(record)
+        RUN_STATE.update(status='done',
+                         message=f"Done: {res['trades']} trades "
+                                 f"({res['start_date']} -> {res['end_date']}, {res['duration_sec']}s)",
+                         detail=record)
+    except Exception as e:
+        RUN_STATE.update(status='error', message=f'Error: {e}', detail=None)
+    finally:
+        RUN_LOCK.release()
 
 class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
-    """Custom request handler that logs requests quietly."""
+    """Serves static files (no-cache) plus a /api/candles JSON endpoint."""
     def log_message(self, format, *args):
         # Suppress logging to avoid cluttering the terminal
         pass
+
+    def end_headers(self):
+        # Never cache: always serve the freshly regenerated HTML/CSV files
+        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Expires', '0')
+        super().end_headers()
+
+    def _send_json(self, obj, status=200):
+        body = json.dumps(obj).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == '/api/candles':
+            try:
+                data = questdb_api.get_candles(
+                    symbol=qs.get('symbol', ['ZL.c.0'])[0],
+                    tf=qs.get('tf', ['1d'])[0],
+                    start=qs.get('start', [None])[0],
+                    end=qs.get('end', [None])[0],
+                    lookback=int(qs.get('lookback', ['3'])[0]),
+                )
+                self._send_json(data)
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=500)
+            return
+
+        if parsed.path == '/api/run':
+            # Kick off a backtest run on a background thread (one at a time).
+            if not RUN_LOCK.acquire(blocking=False):
+                self._send_json({'status': 'busy', 'message': RUN_STATE['message']})
+                return
+            symbol = qs.get('symbol', ['ZL.c.0'])[0]
+            strategy = qs.get('strategy', ['max_unlimited'])[0]
+            start = qs.get('start', [None])[0]
+            end = qs.get('end', [None])[0]
+            try:
+                lookback = max(1, int(qs.get('lookback', ['3'])[0]))
+            except ValueError:
+                lookback = 3
+            threading.Thread(target=_run_backtest_job,
+                             args=(symbol, strategy, start, end, lookback), daemon=True).start()
+            self._send_json({'status': 'running', 'message': f'Started backtest for {symbol}'})
+            return
+
+        if parsed.path == '/api/run_status':
+            self._send_json(RUN_STATE)
+            return
+
+        if parsed.path == '/api/runs':
+            runs = _load_runs()
+            symbol = qs.get('symbol', [None])[0]
+            strategy = qs.get('strategy', [None])[0]
+            if symbol:
+                runs = [r for r in runs if r.get('symbol') == symbol]
+            if strategy:
+                runs = [r for r in runs if r.get('strategy') == strategy]
+            self._send_json({'runs': runs})
+            return
+
+        # Fall back to static file serving
+        super().do_GET()
 
 def run_server():
     # Change working directory to ensure we serve files from the correct folder
@@ -21,9 +154,9 @@ def run_server():
     
     Handler = QuietHTTPRequestHandler
     # Allow port reuse to avoid 'Address already in use' errors on quick restarts
-    socketserver.TCPServer.allow_reuse_address = True
-    
-    with socketserver.TCPServer(("", PORT), Handler) as httpd:
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+
+    with socketserver.ThreadingTCPServer(("", PORT), Handler) as httpd:
         print(f"Serving dashboard files from: {DIRECTORY}")
         print(f"Local Server started at: http://localhost:{PORT}/visualizer.html")
         print("Press Ctrl+C to stop the server.")

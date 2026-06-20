@@ -4,6 +4,7 @@ import urllib.parse
 import requests
 import time
 import os
+from datetime import datetime
 
 def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url="http://localhost:9000"):
     # Use UTC calendar days. Fetch 1m bars where ts in [YYYY-MM-DDT00:00:00Z, next day 00:00:00Z)
@@ -45,7 +46,7 @@ def compute_vwap(df_1m):
     return df
 
 
-def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger=None, long_sl=None, short_sl=None, df_1m=None):
+def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger=None, long_sl=None, short_sl=None, df_1m=None, not_before=None):
     if df_1m is None or df_1m.empty:
         df_1m = fetch_1m_data_for_trading_day(symbol, trading_day)
         
@@ -55,6 +56,7 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
     df_1m = compute_vwap(df_1m)
     position = None
     entry_price = None
+    entry_level = None
     entry_time = None
     exit_price = None
     exit_time = None
@@ -76,6 +78,11 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
         m_vwap = row['vwap']
         m_ts = row['ts']
 
+        # Single-position mode: ignore bars before the prior position closed, so a
+        # same-day re-entry cannot start before the previous trade's exit.
+        if not_before is not None and position is None and m_ts < not_before:
+            continue
+
         if position is None:
             # Step 1: signal generation - live price breaches the breakout trigger.
             if long_trigger is not None and m_high > long_trigger:
@@ -85,7 +92,9 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
 
             # Step 2: entry taken only after the signal, when the live price breaches
             # the 1-minute VWAP (long -> high crosses above VWAP, short -> low crosses
-            # below VWAP). Entry fills at the VWAP breach level.
+            # below VWAP). Entry fills at the VWAP breach level, unless the bar gaps
+            # through VWAP (opens beyond it), in which case it fills pessimistically
+            # at the bar open.
             long_broken = long_signal and m_high > m_vwap
             short_broken = short_signal and m_low < m_vwap
 
@@ -95,29 +104,42 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
                     position = 'Long'
                 else:
                     position = 'Short'
-                entry_price = m_vwap
                 entry_time = m_ts
             elif long_broken:
                 position = 'Long'
-                entry_price = m_vwap
                 entry_time = m_ts
             elif short_broken:
                 position = 'Short'
-                entry_price = m_vwap
                 entry_time = m_ts
+
+            if position == 'Long':
+                # Gap-up (bar opens above VWAP): the VWAP level is unreachable,
+                # so take a pessimistic fill at the bar open.
+                entry_level = m_vwap
+                entry_price = m_open if m_open > m_vwap else m_vwap
+            elif position == 'Short':
+                # Gap-down (bar opens below VWAP): pessimistic fill at the bar open.
+                entry_level = m_vwap
+                entry_price = m_open if m_open < m_vwap else m_vwap
                 
             # If we just entered, check if the same minute bar hits SL
             if position == 'Long':
                 sl_hit = m_low <= long_sl
                 if sl_hit:
-                    exit_price = long_sl
+                    # Normal: fill at the SL level. Gap-down (bar opens below the
+                    # stop): the stop price is unreachable, so take a pessimistic
+                    # fill at the bar open.
+                    exit_price = m_open if m_open < long_sl else long_sl
                     exit_time = m_ts
                     exit_reason = 'SL'
                     break
             elif position == 'Short':
                 sl_hit = m_high >= short_sl
                 if sl_hit:
-                    exit_price = short_sl
+                    # Normal: fill at the SL level. Gap-up (bar opens above the
+                    # stop): the stop price is unreachable, so take a pessimistic
+                    # fill at the bar open.
+                    exit_price = m_open if m_open > short_sl else short_sl
                     exit_time = m_ts
                     exit_reason = 'SL'
                     break
@@ -127,7 +149,9 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
                 # Ongoing position: exit only when stop-loss is hit (no TP)
                 sl_hit = m_low <= long_sl
                 if sl_hit:
-                    exit_price = long_sl
+                    # Normal: fill at the SL level. Gap-down (bar opens below the
+                    # stop): pessimistic fill at the bar open.
+                    exit_price = m_open if m_open < long_sl else long_sl
                     exit_time = m_ts
                     exit_reason = 'SL'
                     break
@@ -135,7 +159,9 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
                 # Ongoing position: exit only when stop-loss is hit (no TP)
                 sl_hit = m_high >= short_sl
                 if sl_hit:
-                    exit_price = short_sl
+                    # Normal: fill at the SL level. Gap-up (bar opens above the
+                    # stop): pessimistic fill at the bar open.
+                    exit_price = m_open if m_open > short_sl else short_sl
                     exit_time = m_ts
                     exit_reason = 'SL'
                     break
@@ -145,10 +171,15 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
         return {
             'position': position,
             'entry_price': entry_price,
+            # The intended VWAP entry level (distinct from the realized fill, which
+            # can gap past it). Lets the visualizer flag pessimistic entry fills.
+            'entry_level': entry_level,
             'entry_time': entry_time.isoformat() if entry_time is not None else None,
             'exit_price': exit_price,
             'exit_time': exit_time.isoformat() if exit_time is not None else None,
-            'exit_reason': exit_reason
+            'exit_reason': exit_reason,
+            # The actual SL trigger level (distinct from the realized fill price)
+            'sl_price': long_sl if position == 'Long' else short_sl
         }
     return None
 
@@ -167,34 +198,48 @@ def resolve_exit_day(position, entry_price, sl, date, symbol):
         if position == 'Long':
             sl_hit = m_low <= sl
             if sl_hit:
-                return sl, m_ts.isoformat(), 'SL'
+                # Normal: fill at the SL level. Gap-down (bar opens below the
+                # stop, e.g. an overnight gap): pessimistic fill at the bar open.
+                fill = m_open if m_open < sl else sl
+                return fill, m_ts.isoformat(), 'SL'
         elif position == 'Short':
             sl_hit = m_high >= sl
             if sl_hit:
-                return sl, m_ts.isoformat(), 'SL'
+                # Normal: fill at the SL level. Gap-up (bar opens above the
+                # stop, e.g. an overnight gap): pessimistic fill at the bar open.
+                fill = m_open if m_open > sl else sl
+                return fill, m_ts.isoformat(), 'SL'
                 
     return sl, None, 'SL'
 
-def run_backtest(df_daily, symbol, breakout_type='max_unlimited'):
+def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3):
+    """Dispatch by strategy variant.
+
+    - 'max_unlimited': allow unlimited concurrent positions (pyramiding).
+    - 'max_one'      : at most one position open at a time; no new entry is
+                       taken while a position is still open.
+    """
     if breakout_type == 'max_unlimited':
-        return run_backtest_unlimited_positions(df_daily, symbol)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, single_position=False)
+    elif breakout_type == 'max_one':
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, single_position=True)
     else:
         raise ValueError(f"Unsupported breakout_type: {breakout_type}")
 
 
-def run_backtest_unlimited_positions(df_daily, symbol):
+def run_backtest_positions(df_daily, symbol, lookback=3, single_position=False):
     trades = []
     active_trades = []
-    
-    for i in range(3, len(df_daily)):
+
+    for i in range(lookback, len(df_daily)):
         row = df_daily.iloc[i]
         date = row['trading_day']
         d_open = row['open']
         d_high = row['high']
         d_low = row['low']
         d_close = row['close']
-        
-        prev_rows = df_daily.iloc[i-3:i]
+
+        prev_rows = df_daily.iloc[i-lookback:i]
         
         long_trigger = prev_rows['high'].max()
         short_trigger = prev_rows['low'].min()
@@ -203,6 +248,7 @@ def run_backtest_unlimited_positions(df_daily, symbol):
 
         # Close any active trades that hit their stop loss today
         const_pending = []
+        closed_today_at = None   # latest intraday exit time among trades closed today
         for active in active_trades:
             pos = active['position']
             entry_price = active['entry_price']
@@ -214,6 +260,9 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                 active['sl'] = sl
                 if d_low <= sl:
                     exit_p, exit_t, reason = resolve_exit_day(pos, entry_price, sl, date, symbol)
+                    if exit_t is not None:
+                        et = pd.to_datetime(exit_t)
+                        closed_today_at = et if closed_today_at is None else max(closed_today_at, et)
                     entry_dt = pd.to_datetime(active['entry_time'])
                     exit_dt = pd.to_datetime(exit_t) if exit_t is not None else pd.to_datetime(date)
                     trades.append({
@@ -221,9 +270,11 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Long',
                         'entry_time': active['entry_time'],
                         'entry_price': entry_price,
+                        'entry_level': active.get('entry_level'),
                         'exit_time': exit_t if exit_t is not None else None,
                         'exit_price': exit_p,
                         'exit_reason': reason,
+                        'sl_price': sl,
                         'profit': exit_p - entry_price,
                         'pnl': (exit_p - entry_price) * 600.0,
                         'duration_days': (exit_dt.date() - entry_dt.date()).days
@@ -236,6 +287,9 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                 active['sl'] = sl
                 if d_high >= sl:
                     exit_p, exit_t, reason = resolve_exit_day(pos, entry_price, sl, date, symbol)
+                    if exit_t is not None:
+                        et = pd.to_datetime(exit_t)
+                        closed_today_at = et if closed_today_at is None else max(closed_today_at, et)
                     entry_dt = pd.to_datetime(active['entry_time'])
                     exit_dt = pd.to_datetime(exit_t) if exit_t is not None else pd.to_datetime(date)
                     trades.append({
@@ -243,9 +297,11 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Short',
                         'entry_time': active['entry_time'],
                         'entry_price': entry_price,
+                        'entry_level': active.get('entry_level'),
                         'exit_time': exit_t if exit_t is not None else None,
                         'exit_price': exit_p,
                         'exit_reason': reason,
+                        'sl_price': sl,
                         'profit': entry_price - exit_p,
                         'pnl': (entry_price - exit_p) * 600.0,
                         'duration_days': (exit_dt.date() - entry_dt.date()).days
@@ -255,7 +311,15 @@ def run_backtest_unlimited_positions(df_daily, symbol):
 
         active_trades = const_pending
 
-        # Always allow a new entry on the signal day, even if other trades are active
+        # In single-position mode, take no new entry while a position is still open.
+        if single_position and len(active_trades) > 0:
+            continue
+
+        # In single-position mode, a same-day re-entry may only start after the
+        # prior position's exit time (prevents overlapping/concurrent trades).
+        entry_not_before = closed_today_at if single_position else None
+
+        # Otherwise allow a new entry on the signal day.
         long_triggered = d_high > long_trigger and long_sl < long_trigger
         short_triggered = d_low < short_trigger and short_sl > short_trigger
 
@@ -266,7 +330,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                 long_trigger=long_trigger,
                 short_trigger=short_trigger,
                 long_sl=long_sl,
-                short_sl=short_sl
+                short_sl=short_sl,
+                not_before=entry_not_before
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -276,9 +341,11 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': res['position'],
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'exit_time': res['exit_time'],
                         'exit_price': res['exit_price'],
                         'exit_reason': res['exit_reason'],
+                        'sl_price': res['sl_price'],
                         'profit': profit,
                         'pnl': profit * 600.0,
                         'duration_days': 0
@@ -289,8 +356,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': res['position'],
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'sl': long_sl if res['position'] == 'Long' else short_sl,
-                        'entry_vwap': res['entry_price']
                     })
         elif long_triggered:
             res = resolve_same_day_trade(
@@ -299,7 +366,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                 long_trigger=long_trigger,
                 short_trigger=None,
                 long_sl=long_sl,
-                short_sl=None
+                short_sl=None,
+                not_before=entry_not_before
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -309,9 +377,11 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Long',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'exit_time': res['exit_time'],
                         'exit_price': res['exit_price'],
                         'exit_reason': res['exit_reason'],
+                        'sl_price': res['sl_price'],
                         'profit': profit,
                         'pnl': profit * 600.0,
                         'duration_days': 0
@@ -322,8 +392,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Long',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'sl': long_sl,
-                        'entry_vwap': res['entry_price']
                     })
         elif short_triggered:
             res = resolve_same_day_trade(
@@ -332,7 +402,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                 long_trigger=long_trigger,
                 short_trigger=short_trigger,
                 long_sl=None,
-                short_sl=short_sl
+                short_sl=short_sl,
+                not_before=entry_not_before
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -342,9 +413,11 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Short',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'exit_time': res['exit_time'],
                         'exit_price': res['exit_price'],
                         'exit_reason': res['exit_reason'],
+                        'sl_price': res['sl_price'],
                         'profit': profit,
                         'pnl': profit * 600.0,
                         'duration_days': 0
@@ -355,8 +428,8 @@ def run_backtest_unlimited_positions(df_daily, symbol):
                         'position': 'Short',
                         'entry_time': res['entry_time'],
                         'entry_price': res['entry_price'],
+                        'entry_level': res['entry_level'],
                         'sl': short_sl,
-                        'entry_vwap': res['entry_price']
                     })
     return pd.DataFrame(trades)
 
@@ -417,42 +490,88 @@ def calculate_metrics(df_trades, start_date, end_date):
     ]
     return pd.DataFrame(metrics)
 
+# Resolve data/output paths relative to this file, not the process cwd.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# All backtest outputs (trades + performance) are written here.
+RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+
+
+def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_date=None,
+                 results_dir=RESULTS_DIR, run_id=None, lookback=3):
+    """Run the backtest for one symbol/strategy and save outputs to results_dir.
+
+    Optional start_date/end_date ('YYYY-MM-DD') limit the backtest window. A
+    3-day lead-in before start_date is retained so the breakout triggers/stops
+    are valid from the first in-range day.
+
+    Output CSVs are named after the inputs (symbol, strategy, lookback, and the
+    resolved date range), so the filename itself describes the run. Re-running
+    identical inputs replaces the same files (the result is deterministic);
+    different inputs produce different files that are kept side by side.
+    Returns a summary dict including run_id and bare filenames.
+    """
+    os.makedirs(results_dir, exist_ok=True)
+
+    daily_file = os.path.join(BASE_DIR, f"{symbol}_daily.csv")
+    if not os.path.exists(daily_file):
+        raise FileNotFoundError(f"{daily_file} not found. Run aggregate_zl_data.py first.")
+
+    df_daily = pd.read_csv(daily_file).sort_values('trading_day').reset_index(drop=True)
+
+    # Apply the date window, keeping `lookback` prior days as lead-in for the triggers.
+    if start_date:
+        idx = df_daily.index[df_daily['trading_day'] >= str(start_date)]
+        if len(idx):
+            df_daily = df_daily.iloc[max(0, idx[0] - lookback):].reset_index(drop=True)
+    if end_date:
+        df_daily = df_daily[df_daily['trading_day'] <= str(end_date)].reset_index(drop=True)
+
+    win_start = df_daily['trading_day'].min()
+    win_end = df_daily['trading_day'].max()
+
+    # Build an input-based slug for the run id + filenames, e.g.
+    #   ZL.c.0_max_one_lb3_2020-05-04_to_2026-04-29
+    if run_id is None:
+        run_id = f"{breakout_type}_lb{lookback}_{win_start}_to_{win_end}"
+    base = f"{symbol}_{run_id}"
+
+    t0 = time.time()
+    df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type, lookback=lookback)
+    duration = time.time() - t0
+
+    trades_name = f"{base}_trades.csv"
+    perf_name = f"{base}_performance.csv"
+    df_trades.to_csv(os.path.join(results_dir, trades_name), index=False)
+    df_metrics = calculate_metrics(df_trades, win_start, win_end)
+    df_metrics.to_csv(os.path.join(results_dir, perf_name), index=False)
+
+    return {
+        'run_id': run_id,
+        'symbol': symbol, 'breakout_type': breakout_type, 'lookback': int(lookback),
+        'trades': int(len(df_trades)),
+        'start_date': str(win_start), 'end_date': str(win_end),
+        'duration_sec': round(duration, 1),
+        'trades_file': trades_name, 'metrics_file': perf_name,
+    }
+
+
 def main():
     symbols = ['ZL.c.0', 'ZL.c.1']
     breakout_types = ['max_unlimited']
-    
+
     for sym in symbols:
-        daily_file = f"{sym}_daily.csv"
-        if not os.path.exists(daily_file):
-            print(f"Error: {daily_file} does not exist. Please run aggregate_zl_data.py first.")
-            continue
-            
-        df_daily = pd.read_csv(daily_file)
-        start_date = df_daily['trading_day'].min()
-        end_date = df_daily['trading_day'].max()
-        
         for bo_type in breakout_types:
             print(f"\nRunning backtest for {sym} using '{bo_type}' breakout strategy...")
-            start_time = time.time()
-            df_trades = run_backtest(df_daily, sym, breakout_type=bo_type)
-            duration = time.time() - start_time
-            print(f"Backtest completed in {duration:.2f} seconds.")
-            
-            # Save trades
-            trades_file = f"{sym}_trades_{bo_type}.csv"
-            df_trades.to_csv(trades_file, index=False)
-            print(f"Saved trades log to: {trades_file} ({len(df_trades)} trades)")
-            
-            # Save metrics
-            df_metrics = calculate_metrics(df_trades, start_date, end_date)
-            metrics_file = f"{sym}_performance_{bo_type}.csv"
-            df_metrics.to_csv(metrics_file, index=False)
-            print(f"Saved performance metrics to: {metrics_file}")
-            
-            # Print metrics summary
-            print(f"\n--- Metrics Summary ({sym} - {bo_type}) ---")
-            print(df_metrics.to_string(index=False))
+            try:
+                res = run_and_save(sym, breakout_type=bo_type)
+            except FileNotFoundError as e:
+                print(f"Error: {e}")
+                continue
+            print(f"Backtest completed in {res['duration_sec']}s.")
+            print(f"Saved trades log to: {res['trades_file']} ({res['trades']} trades)")
+            print(f"Saved performance metrics to: {res['metrics_file']}")
             print("-" * 50)
+
 
 if __name__ == '__main__':
     main()
