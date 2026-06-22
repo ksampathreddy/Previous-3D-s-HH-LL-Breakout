@@ -65,6 +65,14 @@ def _qexec(sql):
     return pd.DataFrame(payload['dataset'], columns=cols)
 
 
+def get_c0_symbols():
+    """Distinct '.c.0' continuous-contract symbols available in futures_1m."""
+    df = _qexec("select distinct symbol from futures_1m order by symbol")
+    if df.empty:
+        return []
+    return [s for s in df['symbol'].tolist() if str(s).endswith('.c.0')]
+
+
 def get_data_range(symbol):
     """Return (min_ts, max_ts) ISO strings for a symbol's 1m data."""
     df = _qexec(f"select min(ts) mn, max(ts) mx from futures_1m where symbol = '{symbol}'")

@@ -6,36 +6,68 @@ import time
 import os
 from datetime import datetime
 
-def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url="http://localhost:9000"):
-    # Use UTC calendar days. Fetch 1m bars where ts in [YYYY-MM-DDT00:00:00Z, next day 00:00:00Z)
-    date_str = str(trading_day)
-    t_day = pd.to_datetime(date_str)
-    start_utc = t_day.strftime('%Y-%m-%dT00:00:00.000000Z')
-    end_utc = (t_day + pd.Timedelta(days=1)).strftime('%Y-%m-%dT00:00:00.000000Z')
+# Per-symbol cache of the full 1-minute history, pre-grouped by UTC calendar
+# day. The backtest resolves entries/exits day-by-day; without this it would
+# issue one QuestDB query per trading day (~2.3s each, thousands of times). We
+# instead fetch the whole series once (~13s) and slice per day from memory.
+_FULL_1M_CACHE = {}
 
-    query = f"select ts, open, high, low, close, volume from futures_1m where symbol = '{symbol}' and ts >= '{start_utc}' and ts < '{end_utc}'"
+
+def _load_full_1m(symbol, questdb_url="http://localhost:9000"):
+    """Fetch a symbol's entire 1m history once, grouped by UTC calendar day.
+
+    Returns a dict {date -> per-day DataFrame sorted by ts}. Cached per symbol.
+    """
+    if symbol in _FULL_1M_CACHE:
+        return _FULL_1M_CACHE[symbol]
+
+    query = f"select ts, open, high, low, close, volume from futures_1m where symbol = '{symbol}'"
     url = f"{questdb_url}/exp?query={urllib.parse.quote(query)}"
-    
     try:
         df = pd.read_csv(url)
     except Exception as e:
-        print(f"Error fetching 1m data for {symbol} on {trading_day}: {e}")
-        return pd.DataFrame()
-        
+        print(f"Error fetching 1m data for {symbol}: {e}")
+        _FULL_1M_CACHE[symbol] = {}
+        return {}
+
     if df.empty:
-        return pd.DataFrame()
-        
+        _FULL_1M_CACHE[symbol] = {}
+        return {}
+
     df['ts'] = pd.to_datetime(df['ts'])
     if df['ts'].dt.tz is None:
         df['ts'] = df['ts'].dt.tz_localize('UTC')
-
-    # Map trading day as the UTC date of the timestamp
+    df = df.sort_values('ts')
+    # Map trading day as the UTC date of the timestamp, then bucket by it.
     df['trading_day_mapped'] = df['ts'].dt.date
-    df_filtered = df[df['trading_day_mapped'] == t_day.date()].sort_values('ts')
-    return df_filtered
+    # Pre-compute intraday VWAP once per UTC day (anchored: cumulative
+    # typical*volume / cumulative volume, in ts order) so the per-trade resolvers
+    # read it straight from the slice instead of recomputing on every call.
+    tp = (df['high'] + df['low'] + df['close']) / 3.0
+    pv = tp * df['volume']
+    df['vwap'] = (pv.groupby(df['trading_day_mapped']).cumsum()
+                  / df['volume'].groupby(df['trading_day_mapped']).cumsum())
+    by_day = {day: g for day, g in df.groupby('trading_day_mapped')}
+    _FULL_1M_CACHE[symbol] = by_day
+    return by_day
+
+
+def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url="http://localhost:9000"):
+    # Use UTC calendar days. Serve the requested day's 1m bars from the cached
+    # full-history slice (identical to the prior per-day QuestDB query, but
+    # without the per-call network round-trip).
+    t_day = pd.to_datetime(str(trading_day))
+    by_day = _load_full_1m(symbol, questdb_url)
+    df_day = by_day.get(t_day.date())
+    if df_day is None or df_day.empty:
+        return pd.DataFrame()
+    # Already globally ts-sorted before grouping, so the slice is in order.
+    return df_day
 
 def compute_vwap(df_1m):
     if df_1m is None or df_1m.empty:
+        return df_1m
+    if 'vwap' in df_1m.columns:   # already precomputed in the cached slice
         return df_1m
     df = df_1m.copy()
     df['typical_price'] = (df['high'] + df['low'] + df['close']) / 3.0
@@ -70,13 +102,21 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
     long_signal = False
     short_signal = False
 
-    for idx, row in df_1m.iterrows():
-        m_open = row['open']
-        m_high = row['high']
-        m_low = row['low']
-        m_close = row['close']
-        m_vwap = row['vwap']
-        m_ts = row['ts']
+    # Iterate over NumPy arrays rather than DataFrame.iterrows(): iterrows builds
+    # a fresh pandas Series per bar and dominated runtime. Timestamps stay as
+    # pandas Timestamps so .isoformat()/comparisons behave exactly as before.
+    opens = df_1m['open'].to_numpy()
+    highs = df_1m['high'].to_numpy()
+    lows = df_1m['low'].to_numpy()
+    vwaps = df_1m['vwap'].to_numpy()
+    ts_list = df_1m['ts'].tolist()
+
+    for i in range(len(ts_list)):
+        m_open = opens[i]
+        m_high = highs[i]
+        m_low = lows[i]
+        m_vwap = vwaps[i]
+        m_ts = ts_list[i]
 
         # Single-position mode: ignore bars before the prior position closed, so a
         # same-day re-entry cannot start before the previous trade's exit.
@@ -187,14 +227,19 @@ def resolve_exit_day(position, entry_price, sl, date, symbol):
     df_1m = fetch_1m_data_for_trading_day(symbol, date)
     if df_1m.empty:
         return sl, None, 'SL'
-        
-    for idx, row in df_1m.iterrows():
-        m_open = row['open']
-        m_high = row['high']
-        m_low = row['low']
-        m_close = row['close']
-        m_ts = row['ts']
-        
+
+    # NumPy iteration (see resolve_same_day_trade) — avoids iterrows() overhead.
+    opens = df_1m['open'].to_numpy()
+    highs = df_1m['high'].to_numpy()
+    lows = df_1m['low'].to_numpy()
+    ts_list = df_1m['ts'].tolist()
+
+    for i in range(len(ts_list)):
+        m_open = opens[i]
+        m_high = highs[i]
+        m_low = lows[i]
+        m_ts = ts_list[i]
+
         if position == 'Long':
             sl_hit = m_low <= sl
             if sl_hit:
@@ -212,22 +257,31 @@ def resolve_exit_day(position, entry_price, sl, date, symbol):
                 
     return sl, None, 'SL'
 
-def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3):
+def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3, max_positions=None):
     """Dispatch by strategy variant.
 
     - 'max_unlimited': allow unlimited concurrent positions (pyramiding).
     - 'max_one'      : at most one position open at a time; no new entry is
                        taken while a position is still open.
+    - 'max_n'        : at most `max_positions` concurrent positions; a new entry
+                       is taken on a signal day only while fewer than N are open.
     """
     if breakout_type == 'max_unlimited':
-        return run_backtest_positions(df_daily, symbol, lookback=lookback, single_position=False)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=None)
     elif breakout_type == 'max_one':
-        return run_backtest_positions(df_daily, symbol, lookback=lookback, single_position=True)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=1)
+    elif breakout_type == 'max_n':
+        n = int(max_positions) if max_positions else 0
+        if n < 1:
+            raise ValueError("max_n requires max_positions >= 1")
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=n)
     else:
         raise ValueError(f"Unsupported breakout_type: {breakout_type}")
 
 
-def run_backtest_positions(df_daily, symbol, lookback=3, single_position=False):
+def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
+    # max_positions: None = unlimited concurrent positions; N = cap at N (1 = single).
+    single_position = (max_positions == 1)
     trades = []
     active_trades = []
 
@@ -311,8 +365,9 @@ def run_backtest_positions(df_daily, symbol, lookback=3, single_position=False):
 
         active_trades = const_pending
 
-        # In single-position mode, take no new entry while a position is still open.
-        if single_position and len(active_trades) > 0:
+        # Position cap: take no new entry once the number of concurrent open
+        # positions reaches the limit (max_positions=None means unlimited).
+        if max_positions is not None and len(active_trades) >= max_positions:
             continue
 
         # In single-position mode, a same-day re-entry may only start after the
@@ -497,7 +552,7 @@ RESULTS_DIR = os.path.join(BASE_DIR, 'results')
 
 
 def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_date=None,
-                 results_dir=RESULTS_DIR, run_id=None, lookback=3):
+                 results_dir=RESULTS_DIR, run_id=None, lookback=3, max_positions=None):
     """Run the backtest for one symbol/strategy and save outputs to results_dir.
 
     Optional start_date/end_date ('YYYY-MM-DD') limit the backtest window. A
@@ -529,14 +584,26 @@ def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_dat
     win_start = df_daily['trading_day'].min()
     win_end = df_daily['trading_day'].max()
 
+    # For max_n the cap N is part of the identity, so it appears in the slug, e.g.
+    #   ZL.c.0_max_n5_lb3_2020-05-04_to_2026-04-29
+    if breakout_type == 'max_n':
+        n = int(max_positions) if max_positions else 0
+        if n < 1:
+            raise ValueError("breakout_type 'max_n' requires max_positions >= 1")
+        bo_tag = f"max_n{n}"
+    else:
+        n = 1 if breakout_type == 'max_one' else None
+        bo_tag = breakout_type
+
     # Build an input-based slug for the run id + filenames, e.g.
     #   ZL.c.0_max_one_lb3_2020-05-04_to_2026-04-29
     if run_id is None:
-        run_id = f"{breakout_type}_lb{lookback}_{win_start}_to_{win_end}"
+        run_id = f"{bo_tag}_lb{lookback}_{win_start}_to_{win_end}"
     base = f"{symbol}_{run_id}"
 
     t0 = time.time()
-    df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type, lookback=lookback)
+    df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type,
+                             lookback=lookback, max_positions=max_positions)
     duration = time.time() - t0
 
     trades_name = f"{base}_trades.csv"
@@ -548,6 +615,7 @@ def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_dat
     return {
         'run_id': run_id,
         'symbol': symbol, 'breakout_type': breakout_type, 'lookback': int(lookback),
+        'max_positions': n,
         'trades': int(len(df_trades)),
         'start_date': str(win_start), 'end_date': str(win_end),
         'duration_sec': round(duration, 1),

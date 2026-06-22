@@ -159,7 +159,19 @@
         .badge.short { background-color: rgba(218, 54, 51, 0.15); color: var(--accent-red); }
         .badge.gap { background-color: rgba(210, 153, 34, 0.18); color: var(--accent-yellow); margin-left: 4px; font-size: 9px; }
 
-        .chart-container { flex: 1; display: flex; flex-direction: column; background-color: var(--bg-color); overflow: hidden; }
+        .chart-container { flex: 1; display: flex; flex-direction: column; background-color: var(--bg-color); overflow: hidden; position: relative; }
+        #loading-overlay {
+            position: absolute; inset: 0; z-index: 20;
+            display: none; align-items: center; justify-content: center; gap: 10px;
+            background: rgba(13, 17, 23, 0.55);
+            color: var(--text-color); font-size: 13px; font-weight: 600;
+        }
+        .spinner {
+            width: 22px; height: 22px;
+            border: 3px solid var(--border-color); border-top-color: var(--accent-blue);
+            border-radius: 50%; animation: spin 0.7s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
         #price-chart-wrapper { flex: 2; border-bottom: 1px solid var(--border-color); position: relative; min-height: 300px; }
         #equity-chart-wrapper { flex: 1; position: relative; min-height: 150px; }
         .chart-title {
@@ -207,7 +219,28 @@
                 <select id="strategy-select">
                     <option value="max_unlimited">Max Breakout Unlimited</option>
                     <option value="max_one">Max Breakout One (single position)</option>
+                    <option value="max_n">Max Breakout N (set entries)</option>
                 </select>
+            </div>
+            <div class="control-group" id="maxn-group" style="display:none;">
+                <label for="bt-maxn">Max entries</label>
+                <input type="number" id="bt-maxn" min="1" max="100" value="5" style="width:60px;" title="Maximum number of concurrent open positions allowed">
+            </div>
+            <div class="control-group">
+                <label for="bt-lookback">Prev days</label>
+                <input type="number" id="bt-lookback" min="1" max="60" value="3" style="width:60px;" title="Number of previous days used for the breakout trigger / stop levels">
+            </div>
+            <div class="control-group">
+                <label for="eq-capital">Start capital</label>
+                <input type="number" id="eq-capital" min="0" step="1000" value="100000" style="width:95px;" title="Starting account capital — the equity curve begins here and adds realized PnL">
+            </div>
+            <div class="control-group">
+                <label for="bt-start">Backtest</label>
+                <input type="date" id="bt-start" title="Backtest start date (optional)">
+                <span style="color:var(--text-muted);">→</span>
+                <input type="date" id="bt-end" title="Backtest end date (optional)">
+                <button id="run-btn">▶ Run Strategy</button>
+                <span id="run-status" style="font-size:12px;color:var(--text-muted);white-space:nowrap;"></span>
             </div>
             <div class="control-group">
                 <label for="tf-select">Timeframe</label>
@@ -248,18 +281,6 @@
                 <button id="goto-btn">Go to</button>
                 <button id="latest-btn" class="secondary" title="Jump to the most recent data (scroll to realtime)">⟫ Latest</button>
             </div>
-            <div class="control-group">
-                <label for="bt-lookback">Prev days</label>
-                <input type="number" id="bt-lookback" min="1" max="60" value="3" style="width:60px;" title="Number of previous days used for the breakout trigger / stop levels">
-            </div>
-            <div class="control-group">
-                <label for="bt-start">Backtest</label>
-                <input type="date" id="bt-start" title="Backtest start date (optional)">
-                <span style="color:var(--text-muted);">→</span>
-                <input type="date" id="bt-end" title="Backtest end date (optional)">
-                <button id="run-btn">▶ Run Strategy</button>
-                <span id="run-status" style="font-size:12px;color:var(--text-muted);white-space:nowrap;"></span>
-            </div>
         </div>
     </header>
 
@@ -285,12 +306,13 @@
         </div>
 
         <div class="chart-container">
+            <div id="loading-overlay"><div class="spinner"></div><span>Loading…</span></div>
             <div id="price-chart-wrapper">
                 <div class="chart-title" id="price-chart-title">Price</div>
                 <div id="indicator-legend" style="display:none;"></div>
             </div>
             <div id="equity-chart-wrapper">
-                <div class="chart-title">Cumulative PnL Curve (USD)</div>
+                <div class="chart-title">Equity Curve (USD)</div>
             </div>
         </div>
     </div>
@@ -299,6 +321,8 @@
         // ---------- Global state ----------
         let priceChart, equityChart;
         let candlestickSeries, equitySeries;
+        let equityBaseline = null;      // starting-capital reference line on the equity chart
+        let startCapital = 100000;      // account capital the equity curve starts from
         let vwapSeries, upperLevelSeries, lowerLevelSeries;     // indicator lines
         let selEntrySeries, selSlSeries;                        // selected-trade overlay
 
@@ -358,7 +382,20 @@
         // Go-to navigation is date-only (UTC midnight) — no time component.
         function secToDateInput(sec) { return new Date(sec * 1000).toISOString().slice(0, 10); }
         function dateInputToSec(val) { return val ? Math.floor(Date.parse(val + 'T00:00:00Z') / 1000) : null; }
-        function fmtUTC(sec) { return new Date(sec * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC'); }
+        function pad2(n) { return String(n).padStart(2, '0'); }
+        // Day-month-year UTC formatting used across the visualization.
+        function fmtUTC(sec) {
+            const d = new Date(sec * 1000);
+            return `${pad2(d.getUTCDate())}-${pad2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()} `
+                 + `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
+        }
+        function fmtTradeTime(iso) {
+            const s = isoToSec(iso);
+            if (s === null) return '';
+            const d = new Date(s * 1000);
+            return `${pad2(d.getUTCDate())}-${pad2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()} `
+                 + `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+        }
         function n2(v) { return (v === null || v === undefined || v === '') ? '—' : Number(v).toFixed(2); }
 
         function parseCSV(text) {
@@ -387,6 +424,8 @@
                 rightPriceScale: { borderColor: '#30363d' },
                 timeScale: { borderColor: '#30363d', timeVisible: true, secondsVisible: false, rightOffset: 8, barSpacing: 7 },
                 crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+                // Date axis + crosshair labels as day-month-year.
+                localization: { dateFormat: 'dd-MM-yyyy' },
             };
 
             priceChart = LightweightCharts.createChart(priceWrapper, { ...common, width: priceWrapper.clientWidth, height: priceWrapper.clientHeight });
@@ -407,6 +446,10 @@
             });
 
             priceChart.subscribeCrosshairMove(param => updateLegend(param));
+            // Strictly hover-only: hide the OHLC legend whenever the cursor leaves the chart.
+            priceWrapper.addEventListener('mouseleave', () => {
+                document.getElementById('indicator-legend').style.display = 'none';
+            });
 
             window.addEventListener('resize', () => {
                 priceChart.resize(priceWrapper.clientWidth, priceWrapper.clientHeight);
@@ -472,24 +515,37 @@
             };
         }
 
+        // Toggle the chart loading overlay.
+        let _loadingDepth = 0;
+        function showLoading(on) {
+            _loadingDepth = Math.max(0, _loadingDepth + (on ? 1 : -1));
+            const el = document.getElementById('loading-overlay');
+            if (el) el.style.display = _loadingDepth > 0 ? 'flex' : 'none';
+        }
+
         async function loadCandles() {
-            const { start, end } = windowFor(currentTf, centerSec || Math.floor(Date.now() / 1000));
-            const params = new URLSearchParams({ symbol: currentSymbol, tf: currentTf, lookback: currentLookback });
-            if (start) params.set('start', start);
-            if (end) params.set('end', end);
+            showLoading(true);
+            try {
+                const { start, end } = windowFor(currentTf, centerSec || Math.floor(Date.now() / 1000));
+                const params = new URLSearchParams({ symbol: currentSymbol, tf: currentTf, lookback: currentLookback });
+                if (start) params.set('start', start);
+                if (end) params.set('end', end);
 
-            const res = await fetch(`/api/candles?${params.toString()}`, { cache: 'no-store' });
-            const data = await res.json();
-            if (data.error) { console.error('API error:', data.error); alert('Data API error: ' + data.error); return; }
+                const res = await fetch(`/api/candles?${params.toString()}`, { cache: 'no-store' });
+                const data = await res.json();
+                if (data.error) { console.error('API error:', data.error); alert('Data API error: ' + data.error); return; }
 
-            dataMin = data.data_min; dataMax = data.data_max;
-            currentBucket = data.bucket_seconds || TF_SEC[currentTf];
-            currentCandles = data.candles || [];
-            candleByTime = new Map(currentCandles.map(c => [c.time, c]));
+                dataMin = data.data_min; dataMax = data.data_max;
+                currentBucket = data.bucket_seconds || TF_SEC[currentTf];
+                currentCandles = data.candles || [];
+                candleByTime = new Map(currentCandles.map(c => [c.time, c]));
 
-            renderCandles();
-            document.getElementById('price-chart-title').innerText =
-                `${currentSymbol} · ${currentTf.toUpperCase()} · ${currentCandles.length} bars (entry: VWAP breach, gap-aware fills)`;
+                renderCandles();
+                document.getElementById('price-chart-title').innerText =
+                    `${currentSymbol} · ${currentTf.toUpperCase()} · ${currentCandles.length} bars (entry: VWAP breach, gap-aware fills)`;
+            } finally {
+                showLoading(false);
+            }
         }
 
         function renderCandles() {
@@ -556,33 +612,43 @@
         // newest (or a specific run_id). Files are never overwritten on disk, but
         // the visualization always shows the latest matching run.
         async function loadRunsList(selectRunId) {
-            const params = new URLSearchParams({ symbol: currentSymbol, strategy: currentStrategy });
-            const res = await fetch(`/api/runs?${params.toString()}`, { cache: 'no-store' });
-            const j = await res.json();
-            runsList = j.runs || [];
-            currentRun = (selectRunId && runsList.find(r => r.run_id === selectRunId)) || runsList[0] || null;
-            return runsList;
+            showLoading(true);
+            try {
+                const params = new URLSearchParams({ symbol: currentSymbol, strategy: currentStrategy });
+                const res = await fetch(`/api/runs?${params.toString()}`, { cache: 'no-store' });
+                const j = await res.json();
+                runsList = j.runs || [];
+                currentRun = (selectRunId && runsList.find(r => r.run_id === selectRunId)) || runsList[0] || null;
+                return runsList;
+            } finally {
+                showLoading(false);
+            }
         }
 
         // Load the trades + metrics for the currently selected run.
         async function loadSelectedRun() {
-            if (!currentRun) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
-            const bust = `?v=${Date.now()}`;
-            const res = await fetch(`results/${currentRun.trades_file}${bust}`, { cache: 'no-store' });
-            if (!res.ok) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
-            tradesData = parseCSV(await res.text()).sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
-            performanceMetrics = currentRun.metrics || {};   // embedded in the manifest
+            showLoading(true);
+            try {
+                if (!currentRun) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
+                const bust = `?v=${Date.now()}`;
+                const res = await fetch(`results/${currentRun.trades_file}${bust}`, { cache: 'no-store' });
+                if (!res.ok) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
+                tradesData = parseCSV(await res.text()).sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
+                performanceMetrics = currentRun.metrics || {};   // embedded in the manifest
 
-            // Sync the chart indicators + UI to this run's lookback and strategy.
-            currentLookback = Number(currentRun.lookback) || 3;
-            document.getElementById('bt-lookback').value = currentLookback;
-            if (currentRun.strategy) {
-                currentStrategy = currentRun.strategy;
-                document.getElementById('strategy-select').value = currentStrategy;
+                // Sync the chart indicators + UI to this run's lookback and strategy.
+                currentLookback = Number(currentRun.lookback) || 3;
+                document.getElementById('bt-lookback').value = currentLookback;
+                if (currentRun.strategy) {
+                    currentStrategy = currentRun.strategy;
+                    document.getElementById('strategy-select').value = currentStrategy;
+                }
+                updateSummaryPanel();
+                populateTradesTable();
+                generateEquityCurve();
+            } finally {
+                showLoading(false);
             }
-            updateSummaryPanel();
-            populateTradesTable();
-            generateEquityCurve();
         }
 
         function updateSummaryPanel() {
@@ -612,7 +678,7 @@
                 const profitClass = profitUSD >= 0 ? 'positive' : 'negative';
                 const pnlText = (profitUSD >= 0 ? '+' : '') + profitUSD.toFixed(2);
                 const typeBadge = `<span class="badge ${trade.position.toLowerCase()}">${trade.position}</span>`;
-                const entryDisplay = trade.entry_time ? String(trade.entry_time).replace('T', ' ').replace('+00:00', '') : '';
+                const entryDisplay = fmtTradeTime(trade.entry_time);
                 const entryGap = isGapFill(trade.entry_price, trade.entry_level);
                 const exitGap = trade.exit_reason === 'SL' && isGapFill(trade.exit_price, trade.sl_price);
                 const gapTag = `<span class="badge gap" title="Gapped through the level — pessimistic fill">GAP</span>`;
@@ -628,18 +694,35 @@
         }
 
         function generateEquityCurve() {
+            // Account equity over time: start capital plus realized PnL, accumulated
+            // at each trade's exit (UTC day). Begins at the start capital.
             const sorted = [...tradesData].filter(t => t.exit_time).sort((a, b) => (a.exit_time > b.exit_time ? 1 : -1));
             let cum = 0;
             const pts = [];
+            if (sorted.length) {
+                // Seed the curve at the start capital, anchored on the earliest entry.
+                let firstEntry = null;
+                tradesData.forEach(t => { const s = isoToSec(t.entry_time); if (s !== null && (firstEntry === null || s < firstEntry)) firstEntry = s; });
+                const seedSec = snapToBucket(firstEntry ?? isoToSec(sorted[0].exit_time), 86400);
+                pts.push({ time: seedSec, value: startCapital });
+            }
             sorted.forEach(t => {
                 cum += t.profit * MULT;
                 const sec = snapToBucket(isoToSec(t.exit_time), 86400);
+                const val = startCapital + cum;
                 // lightweight-charts needs strictly increasing, unique times. Same-day
-                // exits are consecutive (sorted), so collapse them onto one point.
-                if (pts.length && pts[pts.length - 1].time === sec) pts[pts.length - 1].value = cum;
-                else pts.push({ time: sec, value: cum });
+                // exits (and a same-day seed) are consecutive, so collapse them onto one point.
+                if (pts.length && pts[pts.length - 1].time === sec) pts[pts.length - 1].value = val;
+                else pts.push({ time: sec, value: val });
             });
             equitySeries.setData(pts);
+            // Starting-capital reference so gains/losses vs the initial account are obvious.
+            if (equityBaseline) { try { equitySeries.removePriceLine(equityBaseline); } catch (e) {} equityBaseline = null; }
+            equityBaseline = equitySeries.createPriceLine({
+                price: startCapital, color: '#8b949e', lineWidth: 1,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                axisLabelVisible: true, title: 'Start capital',
+            });
             try { equityChart.timeScale().fitContent(); } catch (e) {}
         }
 
@@ -695,6 +778,11 @@
             if (bs) params.set('start', bs);
             if (be) params.set('end', be);
             if (lb) params.set('lookback', lb);
+            // For the 'Max Breakout N' strategy, pass the entry cap N.
+            if (currentStrategy === 'max_n') {
+                const mn = Math.max(1, Number(document.getElementById('bt-maxn').value) || 5);
+                params.set('max_positions', mn);
+            }
 
             btn.disabled = true;
             status.style.color = 'var(--accent-yellow)';
@@ -767,6 +855,11 @@
                 currentLookback = Math.max(1, Number(e.target.value) || 3);
                 loadCandles();
             });
+            document.getElementById('eq-capital').addEventListener('change', (e) => {
+                // Redraw the equity curve from the new starting capital (no re-run needed).
+                startCapital = Math.max(0, Number(e.target.value) || 0);
+                generateEquityCurve();
+            });
             document.getElementById('latest-btn').addEventListener('click', () => {
                 centerSec = dataMax ? isoToSec(dataMax) : Math.floor(Date.now() / 1000);
                 selectedSec = null;
@@ -776,10 +869,25 @@
             document.getElementById('run-btn').addEventListener('click', runStrategy);
         }
 
+        // Populate the Symbol dropdown with every '.c.0' symbol in futures_1m.
+        async function loadSymbols() {
+            try {
+                const res = await fetch('/api/symbols', { cache: 'no-store' });
+                const syms = (await res.json()).symbols || [];
+                if (!syms.length) return;
+                const sel = document.getElementById('symbol-select');
+                const prev = currentSymbol;
+                sel.innerHTML = syms.map(s => `<option value="${s}">${s}</option>`).join('');
+                currentSymbol = syms.includes(prev) ? prev : (syms.includes('ZL.c.0') ? 'ZL.c.0' : syms[0]);
+                sel.value = currentSymbol;
+            } catch (e) { console.error('symbol list failed', e); }
+        }
+
         // ---------- Boot ----------
         window.addEventListener('load', async () => {
             initCharts();
             initControls();
+            await loadSymbols();               // fill dropdown with all .c.0 symbols
             await loadRunsList();              // pick the latest saved run
             await loadSelectedRun();           // load its trades + metrics
             await loadCandles();               // full history (daily)

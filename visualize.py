@@ -45,13 +45,14 @@ def _append_run(record):
             json.dump(runs, f, indent=2)
 
 
-def _run_backtest_job(symbol, strategy, start, end, lookback):
+def _run_backtest_job(symbol, strategy, start, end, lookback, max_positions=None):
     """Run a backtest for one symbol/strategy, compute its financial metrics,
     and register it in the run manifest. Executed on a background thread."""
     try:
         RUN_STATE.update(status='running', message=f'Running backtest for {symbol}…', detail=None)
         res = backtest_strategy.run_and_save(symbol, breakout_type=strategy,
-                                             start_date=start, end_date=end, lookback=lookback)
+                                             start_date=start, end_date=end, lookback=lookback,
+                                             max_positions=max_positions)
         RUN_STATE.update(message=f'Computing performance metrics for {symbol}…')
         metrics = calculate_financial_metrics.calculate_financial_performance(
             os.path.join(RESULTS_DIR, res['trades_file']), symbol,
@@ -98,6 +99,13 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if parsed.path == '/api/symbols':
+            try:
+                self._send_json({'symbols': questdb_api.get_c0_symbols()})
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=500)
+            return
+
         if parsed.path == '/api/candles':
             try:
                 data = questdb_api.get_candles(
@@ -125,8 +133,15 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 lookback = max(1, int(qs.get('lookback', ['3'])[0]))
             except ValueError:
                 lookback = 3
+            # max_positions: only meaningful for the 'max_n' strategy (cap N >= 1).
+            max_positions = None
+            if strategy == 'max_n':
+                try:
+                    max_positions = max(1, int(qs.get('max_positions', ['5'])[0]))
+                except ValueError:
+                    max_positions = 5
             threading.Thread(target=_run_backtest_job,
-                             args=(symbol, strategy, start, end, lookback), daemon=True).start()
+                             args=(symbol, strategy, start, end, lookback, max_positions), daemon=True).start()
             self._send_json({'status': 'running', 'message': f'Started backtest for {symbol}'})
             return
 
