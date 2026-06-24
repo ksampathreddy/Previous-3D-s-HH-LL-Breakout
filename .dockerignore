@@ -1,0 +1,11 @@
+.git
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+.vscode/
+.idea/
+# Saved backtest outputs are runtime data; keep them on a mounted disk, not in
+# the image. Drop this line if you want the current results/ baked in.
+results/

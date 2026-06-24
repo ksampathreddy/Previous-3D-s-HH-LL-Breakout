@@ -1,5 +1,7 @@
 *.csv
 *.pyc
+*.bat
 .claude/
 __pycache__/
 .tools/
+deploy/

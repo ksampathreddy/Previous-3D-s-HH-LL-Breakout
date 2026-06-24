@@ -172,6 +172,25 @@
             border-radius: 50%; animation: spin 0.7s linear infinite;
         }
         @keyframes spin { to { transform: rotate(360deg); } }
+        /* All-products results table (shown when Symbol = All products) */
+        #results-view {
+            position: absolute; inset: 0; z-index: 15; overflow: auto;
+            background: var(--bg-color); padding: 14px;
+        }
+        #results-title { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
+        #results-title small { color: var(--text-muted); font-weight: 400; }
+        .results-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .results-table th {
+            position: sticky; top: 0; background: var(--card-bg); color: var(--text-muted);
+            text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--border-color); white-space: nowrap;
+        }
+        .results-table th:first-child { text-align: left; }
+        .results-table td { padding: 9px 12px; border-bottom: 1px solid var(--border-color); text-align: right; }
+        .results-table td:first-child { text-align: left; font-weight: 600; }
+        .results-table tbody tr { cursor: pointer; }
+        .results-table tbody tr:hover td { background: var(--hover-bg); }
+        .results-table td.positive { color: var(--accent-green); }
+        .results-table td.negative { color: var(--accent-red); }
         #price-chart-wrapper { flex: 2; border-bottom: 1px solid var(--border-color); position: relative; min-height: 300px; }
         #equity-chart-wrapper { flex: 1; position: relative; min-height: 150px; }
         .chart-title {
@@ -205,30 +224,33 @@
 </head>
 <body>
     <header>
-        <div class="header-title"><span>📊</span> ZL VWAP Breakout Visualizer</div>
+        <div class="header-title"><span>📊</span>Previous 3D Breakout Visualizer</div>
         <div class="controls">
             <div class="control-group">
                 <label for="symbol-select">Symbol</label>
                 <select id="symbol-select">
-                    <option value="ZL.c.0">ZL.c.0</option>
-                    <option value="ZL.c.1">ZL.c.1</option>
+                    <option value="__ALL__">All products</option>
                 </select>
             </div>
             <div class="control-group">
-                <label for="strategy-select">Strategy</label>
-                <select id="strategy-select">
-                    <option value="max_unlimited">Max Breakout Unlimited</option>
-                    <option value="max_one">Max Breakout One (single position)</option>
-                    <option value="max_n">Max Breakout N (set entries)</option>
+                <label for="bt-entries">Entries</label>
+                <select id="bt-entries" title="Max number of concurrent entries (open positions). N = up to N at once; Unlimited = no cap.">
+                    <option value="1">1</option>
+                    <option value="2" selected>2</option>
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                    <option value="5">5</option>
+                    <option value="6">6</option>
+                    <option value="7">7</option>
+                    <option value="8">8</option>
+                    <option value="9">9</option>
+                    <option value="10">10</option>
+                    <option value="0">Unlimited</option>
                 </select>
-            </div>
-            <div class="control-group" id="maxn-group" style="display:none;">
-                <label for="bt-maxn">Max entries</label>
-                <input type="number" id="bt-maxn" min="1" max="100" value="5" style="width:60px;" title="Maximum number of concurrent open positions allowed">
             </div>
             <div class="control-group">
                 <label for="bt-lookback">Prev days</label>
-                <input type="number" id="bt-lookback" min="1" max="60" value="3" style="width:60px;" title="Number of previous days used for the breakout trigger / stop levels">
+                <input type="number" id="bt-lookback" min="1" max="60" value="3" style="width:60px;" title="How many previous trading days' highs &amp; lows define the breakout trigger and stop levels (the bias).">
             </div>
             <div class="control-group">
                 <label for="eq-capital">Start capital</label>
@@ -307,6 +329,10 @@
 
         <div class="chart-container">
             <div id="loading-overlay"><div class="spinner"></div><span>Loading…</span></div>
+            <div id="results-view" style="display:none;">
+                <div id="results-title"></div>
+                <div id="results-table-wrap"></div>
+            </div>
             <div id="price-chart-wrapper">
                 <div class="chart-title" id="price-chart-title">Price</div>
                 <div id="indicator-legend" style="display:none;"></div>
@@ -334,8 +360,10 @@
         let tradesData = [];
         let performanceMetrics = {};
 
-        let currentSymbol = 'ZL.c.0';
-        let currentStrategy = 'max_unlimited';
+        const ALL_SYMBOL = '__ALL__';   // Symbol dropdown value for the all-products view
+        let currentSymbol = ALL_SYMBOL;
+        let currentStrategy = 'max_unlimited';   // derived from the Entries input
+        let currentMaxPos = null;                // N for max_n (null = unlimited)
         let currentTf = '1d';
         let centerSec = null;           // chart center time for navigation
         let selectedSec = null;         // user-picked "Go to" time, highlighted on chart
@@ -353,7 +381,7 @@
             '6M': 15778800, '12M': 31557600,
         };
         const FULL_HISTORY_SEC = 86400;  // daily+ load full history by default
-        const MULT = 600.0;              // CBOT Soybean Oil: 1.00 point = $600
+        let MULT = 600.0;                // $ per 1.00 point — set per symbol from /api/point_value
 
         // Snap an event time to the candle bucket that contains it (works for any
         // timeframe, including months where buckets aren't fixed-length).
@@ -396,7 +424,14 @@
             return `${pad2(d.getUTCDate())}-${pad2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()} `
                  + `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
         }
-        function n2(v) { return (v === null || v === undefined || v === '') ? '—' : Number(v).toFixed(2); }
+        // Full-precision number formatter — shows the exact value as stored in
+        // QuestDB (JS shortest round-trip string), never rounded/truncated.
+        function fmtFull(v) {
+            if (v === null || v === undefined || v === '') return null;
+            const n = Number(v);
+            return Number.isFinite(n) ? String(n) : null;
+        }
+        function n2(v) { const s = fmtFull(v); return s === null ? '—' : s; }
 
         function parseCSV(text) {
             const lines = text.trim().split('\n');
@@ -424,14 +459,20 @@
                 rightPriceScale: { borderColor: '#30363d' },
                 timeScale: { borderColor: '#30363d', timeVisible: true, secondsVisible: false, rightOffset: 8, barSpacing: 7 },
                 crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-                // Date axis + crosshair labels as day-month-year.
-                localization: { dateFormat: 'dd-MM-yyyy' },
             };
 
-            priceChart = LightweightCharts.createChart(priceWrapper, { ...common, width: priceWrapper.clientWidth, height: priceWrapper.clientHeight });
+            // Price chart: day-month-year dates + FULL-PRECISION prices on the
+            // axis & crosshair (exact QuestDB values, never rounded).
+            priceChart = LightweightCharts.createChart(priceWrapper, {
+                ...common, width: priceWrapper.clientWidth, height: priceWrapper.clientHeight,
+                localization: { dateFormat: 'dd-MM-yyyy', priceFormatter: v => (fmtFull(v) ?? '') },
+            });
+            // Custom price format so candle/line values are shown at full precision.
+            const fullPriceFormat = { type: 'custom', minMove: 1e-8, formatter: v => (fmtFull(v) ?? '') };
             candlestickSeries = priceChart.addCandlestickSeries({
                 upColor: '#26a69a', downColor: '#ef5350', borderVisible: false,
                 wickUpColor: '#26a69a', wickDownColor: '#ef5350',
+                priceFormat: fullPriceFormat,
             });
             vwapSeries = priceChart.addLineSeries({ color: '#d29922', lineWidth: 2, title: 'VWAP', priceLineVisible: false, lastValueVisible: false });
             upperLevelSeries = priceChart.addLineSeries({ color: '#2ea043', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, title: 'Prev-3d High', priceLineVisible: false, lastValueVisible: false });
@@ -439,7 +480,10 @@
             selEntrySeries = priceChart.addLineSeries({ color: '#58a6ff', lineWidth: 2, title: 'Entry Fill', priceLineVisible: false, lastValueVisible: false });
             selSlSeries = priceChart.addLineSeries({ color: '#f85149', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dotted, title: 'Trade SL', priceLineVisible: false, lastValueVisible: false });
 
-            equityChart = LightweightCharts.createChart(equityWrapper, { ...common, width: equityWrapper.clientWidth, height: equityWrapper.clientHeight });
+            equityChart = LightweightCharts.createChart(equityWrapper, {
+                ...common, width: equityWrapper.clientWidth, height: equityWrapper.clientHeight,
+                localization: { dateFormat: 'dd-MM-yyyy' },
+            });
             equitySeries = equityChart.addAreaSeries({
                 topColor: 'rgba(88, 166, 255, 0.4)', bottomColor: 'rgba(88, 166, 255, 0.0)',
                 lineColor: '#58a6ff', lineWidth: 2,
@@ -504,10 +548,24 @@
         }
 
         // ---------- Candle loading / rendering ----------
+        const DAY_SEC = 86400;
+        const MAX_1M_BARS = 30000;   // keep in sync with backend MAX_CANDLES
         function windowFor(tf, center) {
-            // Daily and higher: load full history (backend default). Intraday:
-            // a window of ~500 bars centered on the navigation target.
+            // Daily and higher: load full history (backend default).
             if (TF_SEC[tf] >= FULL_HISTORY_SEC) return { start: null, end: null };
+            // 1m: show full intraday detail across many days.
+            //  - After picking a date and clicking "Go" (selectedSec set): load
+            //    15 calendar days starting at the selected day (inclusive).
+            //  - Otherwise (just selecting the 1m timeframe / "Latest"): load the
+            //    most recent ~MAX_1M_BARS bars up to the navigation target.
+            if (tf === '1m') {
+                const iso = s => new Date(s * 1000).toISOString();
+                if (selectedSec !== null) {
+                    const dayStart = Math.floor(center / DAY_SEC) * DAY_SEC;
+                    return { start: iso(dayStart), end: iso(dayStart + 15 * DAY_SEC) };
+                }
+                return { start: iso(center - MAX_1M_BARS * 60), end: iso(center + DAY_SEC) };
+            }
             const half = TF_SEC[tf] * 250;
             return {
                 start: new Date((center - half) * 1000).toISOString(),
@@ -557,6 +615,9 @@
             vwapSeries.setData(pickLine('vwap'));
             upperLevelSeries.setData(pickLine('long_trigger'));  // == short_sl
             lowerLevelSeries.setData(pickLine('short_trigger')); // == long_sl
+            // Keep the level labels in sync with the active Prev-days lookback.
+            upperLevelSeries.applyOptions({ title: `Prev-${currentLookback}d High` });
+            lowerLevelSeries.applyOptions({ title: `Prev-${currentLookback}d Low` });
 
             // Clear any selected-trade overlay when reloading candles
             selEntrySeries.setData([]);
@@ -579,7 +640,7 @@
                         time: et, position: isLong ? 'belowBar' : 'aboveBar',
                         color: isLong ? '#2ea043' : '#da3633',
                         shape: isLong ? 'arrowUp' : 'arrowDown',
-                        text: `${trade.position} ${Number(trade.entry_price).toFixed(2)}`,
+                        text: `${trade.position} ${n2(trade.entry_price)}`,
                     });
                 }
                 const xSec = isoToSec(trade.exit_time);
@@ -588,7 +649,7 @@
                     markers.push({
                         time: xt, position: isLong ? 'aboveBar' : 'belowBar',
                         color: profitUSD >= 0 ? '#58a6ff' : '#f85149', shape: 'circle',
-                        text: `Exit ${Number(trade.exit_price).toFixed(2)} (${profitUSD >= 0 ? '+' : ''}${profitUSD.toFixed(0)})`,
+                        text: `Exit ${n2(trade.exit_price)} (${profitUSD >= 0 ? '+' : ''}${profitUSD.toFixed(0)})`,
                     });
                 }
             });
@@ -616,8 +677,14 @@
             try {
                 const params = new URLSearchParams({ symbol: currentSymbol, strategy: currentStrategy });
                 const res = await fetch(`/api/runs?${params.toString()}`, { cache: 'no-store' });
-                const j = await res.json();
-                runsList = j.runs || [];
+                let list = (await res.json()).runs || [];
+                // For max_n, show ONLY the run matching the chosen entry cap N.
+                // (Strict: if none exists, leave it empty so the Entries selector
+                //  doesn't snap back to a different N's run.)
+                if (currentStrategy === 'max_n' && currentMaxPos != null) {
+                    list = list.filter(r => Number(r.max_positions) === currentMaxPos);
+                }
+                runsList = list;
                 currentRun = (selectRunId && runsList.find(r => r.run_id === selectRunId)) || runsList[0] || null;
                 return runsList;
             } finally {
@@ -636,13 +703,12 @@
                 tradesData = parseCSV(await res.text()).sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
                 performanceMetrics = currentRun.metrics || {};   // embedded in the manifest
 
-                // Sync the chart indicators + UI to this run's lookback and strategy.
+                // Sync the chart indicators + UI to this run's lookback and entries.
                 currentLookback = Number(currentRun.lookback) || 3;
                 document.getElementById('bt-lookback').value = currentLookback;
-                if (currentRun.strategy) {
-                    currentStrategy = currentRun.strategy;
-                    document.getElementById('strategy-select').value = currentStrategy;
-                }
+                currentStrategy = currentRun.strategy || currentStrategy;
+                currentMaxPos = (currentRun.max_positions != null) ? Number(currentRun.max_positions) : null;
+                document.getElementById('bt-entries').value = (currentMaxPos != null) ? currentMaxPos : 0;
                 updateSummaryPanel();
                 populateTradesTable();
                 generateEquityCurve();
@@ -685,8 +751,8 @@
                 tr.innerHTML = `
                     <td>${entryDisplay}</td>
                     <td>${typeBadge}</td>
-                    <td>${Number(trade.entry_price).toFixed(2)}${entryGap ? gapTag : ''}</td>
-                    <td>${Number(trade.exit_price).toFixed(2)}${exitGap ? gapTag : ''}</td>
+                    <td>${n2(trade.entry_price)}${entryGap ? gapTag : ''}</td>
+                    <td>${n2(trade.exit_price)}${exitGap ? gapTag : ''}</td>
                     <td class="${profitClass}" style="font-weight: 500;">${pnlText}</td>`;
                 tr.addEventListener('click', () => handleTradeClick(idx, tr));
                 tbody.appendChild(tr);
@@ -767,8 +833,20 @@
             loadCandles();
         }
 
+        // Read the Entries input -> strategy + position cap. 0/blank = unlimited.
+        function updateStrategyFromEntries() {
+            const n = Math.max(0, Math.floor(Number(document.getElementById('bt-entries').value) || 0));
+            if (n <= 0) { currentStrategy = 'max_unlimited'; currentMaxPos = null; }
+            else { currentStrategy = 'max_n'; currentMaxPos = n; }
+            return { strategy: currentStrategy, maxpos: currentMaxPos };
+        }
+
         // Trigger a backtest run on the backend and poll until it finishes.
         async function runStrategy() {
+            updateStrategyFromEntries();
+            // "All products" selected -> sweep every symbol with the current inputs.
+            if (currentSymbol === ALL_SYMBOL) return runAllProducts();
+
             const btn = document.getElementById('run-btn');
             const status = document.getElementById('run-status');
             const params = new URLSearchParams({ symbol: currentSymbol, strategy: currentStrategy });
@@ -778,11 +856,7 @@
             if (bs) params.set('start', bs);
             if (be) params.set('end', be);
             if (lb) params.set('lookback', lb);
-            // For the 'Max Breakout N' strategy, pass the entry cap N.
-            if (currentStrategy === 'max_n') {
-                const mn = Math.max(1, Number(document.getElementById('bt-maxn').value) || 5);
-                params.set('max_positions', mn);
-            }
+            if (currentStrategy === 'max_n') params.set('max_positions', currentMaxPos);
 
             btn.disabled = true;
             status.style.color = 'var(--accent-yellow)';
@@ -815,6 +889,126 @@
         }
         let RUN_STATE_DETAIL = null;
 
+        // Apply the CURRENT inputs (entries, lookback, dates) to every product.
+        async function runAllProducts() {
+            updateStrategyFromEntries();
+            const btn = document.getElementById('run-btn');
+            const status = document.getElementById('run-status');
+
+            const params = new URLSearchParams({ strategy: currentStrategy });
+            const bs = document.getElementById('bt-start').value;
+            const be = document.getElementById('bt-end').value;
+            const lb = document.getElementById('bt-lookback').value;
+            if (bs) params.set('start', bs);
+            if (be) params.set('end', be);
+            if (lb) params.set('lookback', lb);
+            if (currentStrategy === 'max_n') params.set('max_positions', currentMaxPos);
+
+            const entriesTxt = currentMaxPos == null ? 'unlimited' : currentMaxPos;
+            const desc = `entries=${entriesTxt}, prev days=${lb || 3}` + (bs || be ? `, ${bs || '…'}→${be || '…'}` : '');
+            if (!confirm(`Run on ALL products with: ${desc}?\nThis runs every symbol and may take a few minutes.`)) return;
+
+            btn.disabled = true;
+            status.style.color = 'var(--accent-yellow)';
+            status.innerText = 'Starting all-products run…';
+
+            const res = await fetch(`/api/run_all?${params.toString()}`, { cache: 'no-store' });
+            const j = await res.json();
+            if (j.status === 'busy') {
+                status.innerText = 'A run is already in progress…';
+                btn.disabled = false;
+                return;
+            }
+
+            await new Promise(resolve => {
+                const poll = setInterval(async () => {
+                    const s = await (await fetch('/api/run_status', { cache: 'no-store' })).json();
+                    status.innerText = s.message || s.status;
+                    if (s.status === 'done' || s.status === 'error') {
+                        clearInterval(poll);
+                        status.style.color = s.status === 'done' ? 'var(--accent-green)' : 'var(--accent-red)';
+                        resolve();
+                    }
+                }, 1000);
+            });
+
+            // Show the all-products results table for the settings just run.
+            document.getElementById('symbol-select').value = ALL_SYMBOL;
+            currentSymbol = ALL_SYMBOL;
+            showResultsView(true);
+            await loadAllResults();
+            btn.disabled = false;
+        }
+
+        // ---------- All-products results table ----------
+        function showResultsView(on) {
+            document.getElementById('results-view').style.display = on ? 'block' : 'none';
+            if (on) {
+                // Clear the single-symbol sidebar so it isn't mistaken for the table.
+                ['metric-pnl','metric-winrate','metric-trades','metric-factor','metric-drawdown','metric-sharpe']
+                    .forEach(id => { const el = document.getElementById(id); if (el) el.innerText = '—'; });
+                document.getElementById('trades-tbody').innerHTML = '';
+                document.getElementById('trades-count').innerText = '';
+            }
+        }
+
+        // Load every product's saved run matching the current entries/lookback and
+        // render the comparison table.
+        async function loadAllResults() {
+            showLoading(true);
+            try {
+                updateStrategyFromEntries();
+                const lb = Math.max(1, Number(document.getElementById('bt-lookback').value) || 3);
+                const all = ((await (await fetch('/api/runs', { cache: 'no-store' })).json()).runs) || [];
+                const bySym = {};
+                for (const r of all) {                       // runs are newest-first
+                    if (r.strategy !== currentStrategy) continue;
+                    if (Number(r.lookback) !== lb) continue;
+                    if (currentStrategy === 'max_n' && Number(r.max_positions) !== currentMaxPos) continue;
+                    if (!bySym[r.symbol]) bySym[r.symbol] = r;
+                }
+                renderResultsTable(Object.values(bySym), lb);
+            } finally { showLoading(false); }
+        }
+
+        function renderResultsTable(runs, lb) {
+            const title = document.getElementById('results-title');
+            const wrap = document.getElementById('results-table-wrap');
+            const entriesTxt = currentMaxPos == null ? 'unlimited' : currentMaxPos;
+            title.innerHTML = `All products &nbsp;<small>entries = ${entriesTxt}, prev days = ${lb} · ${runs.length} products · click a row to open its chart</small>`;
+            if (!runs.length) {
+                wrap.innerHTML = `<div style="padding:20px;color:var(--text-muted);">No saved results for these settings yet. Set <b>Entries</b> and <b>Prev days</b>, then click <b>▶ Run Strategy</b> to run all products.</div>`;
+                return;
+            }
+            const rows = runs.map(r => {
+                const m = r.metrics || {};
+                return {
+                    sym: r.symbol, trades: r.trades,
+                    win: m['Trade Win Rate %'], pf: m['Lot1 Profit Factor'],
+                    pnl: m['Total Net PnL (USD)'], dd: m['Lot1 Max Drawdown (USD)'],
+                    sh: m['Daily Sharpe Ratio (Annualized)'], dur: m['Average Duration (Days)'],
+                };
+            }).sort((a, b) => ((b.pnl ?? -1e18) - (a.pnl ?? -1e18)));
+            const money = v => (v == null) ? '—' : (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 0 });
+            const cell = v => (v == null || v === '') ? '—' : v;
+            let h = `<table class="results-table"><thead><tr>
+                <th>Symbol</th><th>Trades</th><th>Win %</th><th>Profit Factor</th>
+                <th>Net PnL (USD)</th><th>Max DD (USD)</th><th>Sharpe</th><th>Avg Dur (d)</th></tr></thead><tbody>`;
+            for (const x of rows) {
+                const cls = (x.pnl ?? 0) >= 0 ? 'positive' : 'negative';
+                h += `<tr data-sym="${x.sym}">
+                    <td>${x.sym}</td><td>${cell(x.trades)}</td><td>${cell(x.win)}</td><td>${cell(x.pf)}</td>
+                    <td class="${cls}">${money(x.pnl)}</td><td>${money(x.dd)}</td><td>${cell(x.sh)}</td><td>${cell(x.dur)}</td></tr>`;
+            }
+            h += '</tbody></table>';
+            wrap.innerHTML = h;
+            wrap.querySelectorAll('tr[data-sym]').forEach(tr => tr.addEventListener('click', () => {
+                const sel = document.getElementById('symbol-select');
+                sel.value = tr.getAttribute('data-sym');
+                sel.dispatchEvent(new Event('change'));
+            }));
+        }
+
         // Navigate to the picked date (UTC) and highlight that candle.
         function goToSelected() {
             const sec = dateInputToSec(document.getElementById('goto-dt').value);
@@ -822,6 +1016,9 @@
             centerSec = sec;
             selectedSec = sec;              // highlighted by buildMarkers()
             loadCandles().then(() => {
+                // For 1m we load 15 days from the selected date — keep the whole
+                // span visible (renderCandles already fit it) instead of zooming in.
+                if (currentTf === '1m') return;
                 const st = snapEventToCandle(sec);
                 if (st !== null) {
                     const tfSec = TF_SEC[currentTf];
@@ -833,15 +1030,29 @@
         function initControls() {
             document.getElementById('symbol-select').addEventListener('change', async (e) => {
                 currentSymbol = e.target.value;
+                if (currentSymbol === ALL_SYMBOL) {     // all-products results table
+                    showResultsView(true);
+                    await loadAllResults();
+                    return;
+                }
+                showResultsView(false);                 // single-symbol chart view
+                await loadPointValue();
                 await loadRunsList();
                 await loadSelectedRun();
                 await loadCandles();
             });
-            document.getElementById('strategy-select').addEventListener('change', async (e) => {
-                currentStrategy = e.target.value;
+            document.getElementById('bt-entries').addEventListener('change', async () => {
+                updateStrategyFromEntries();
+                if (currentSymbol === ALL_SYMBOL) { await loadAllResults(); return; }
                 await loadRunsList();
                 await loadSelectedRun();
-                await loadCandles();
+                // If no saved run exists for the chosen entries, prompt to run it.
+                const st = document.getElementById('run-status');
+                if (!currentRun) {
+                    const e = (currentMaxPos == null) ? 'unlimited' : currentMaxPos;
+                    st.style.color = 'var(--text-muted)';
+                    st.innerText = `No saved run for entries=${e} — click ▶ Run Strategy.`;
+                }
             });
             document.getElementById('tf-select').addEventListener('change', (e) => setTimeframe(e.target.value));
             document.getElementById('cal-btn').addEventListener('click', () => {
@@ -853,6 +1064,7 @@
             document.getElementById('bt-lookback').addEventListener('change', (e) => {
                 // Live-preview the chart indicators at the chosen lookback.
                 currentLookback = Math.max(1, Number(e.target.value) || 3);
+                if (currentSymbol === ALL_SYMBOL) { loadAllResults(); return; }
                 loadCandles();
             });
             document.getElementById('eq-capital').addEventListener('change', (e) => {
@@ -869,6 +1081,15 @@
             document.getElementById('run-btn').addEventListener('click', runStrategy);
         }
 
+        // Fetch the current symbol's $-per-point multiplier (drives all USD figures).
+        async function loadPointValue() {
+            try {
+                const res = await fetch(`/api/point_value?symbol=${encodeURIComponent(currentSymbol)}`, { cache: 'no-store' });
+                const j = await res.json();
+                if (j.point_value) MULT = Number(j.point_value);
+            } catch (e) { console.error('point value failed', e); }
+        }
+
         // Populate the Symbol dropdown with every '.c.0' symbol in futures_1m.
         async function loadSymbols() {
             try {
@@ -877,8 +1098,10 @@
                 if (!syms.length) return;
                 const sel = document.getElementById('symbol-select');
                 const prev = currentSymbol;
-                sel.innerHTML = syms.map(s => `<option value="${s}">${s}</option>`).join('');
-                currentSymbol = syms.includes(prev) ? prev : (syms.includes('ZL.c.0') ? 'ZL.c.0' : syms[0]);
+                sel.innerHTML = `<option value="${ALL_SYMBOL}">All products</option>`
+                              + syms.map(s => `<option value="${s}">${s}</option>`).join('');
+                // Default to "All products" unless a specific symbol was already chosen.
+                currentSymbol = (prev === ALL_SYMBOL || syms.includes(prev)) ? prev : ALL_SYMBOL;
                 sel.value = currentSymbol;
             } catch (e) { console.error('symbol list failed', e); }
         }
@@ -887,7 +1110,14 @@
         window.addEventListener('load', async () => {
             initCharts();
             initControls();
-            await loadSymbols();               // fill dropdown with all .c.0 symbols
+            updateStrategyFromEntries();        // entries input -> strategy/maxpos
+            await loadSymbols();                // fill dropdown (default: All products)
+            if (currentSymbol === ALL_SYMBOL) {
+                showResultsView(true);
+                await loadAllResults();         // all-products comparison table
+                return;
+            }
+            await loadPointValue();            // $-per-point for the starting symbol
             await loadRunsList();              // pick the latest saved run
             await loadSelectedRun();           // load its trades + metrics
             await loadCandles();               // full history (daily)

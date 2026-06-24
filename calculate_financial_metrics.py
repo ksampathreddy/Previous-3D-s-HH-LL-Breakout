@@ -2,17 +2,19 @@ import pandas as pd
 import numpy as np
 import os
 
+import asset_config
+
 def calculate_financial_performance(trades_file, symbol, strategy_name, start_date, end_date):
     if not os.path.exists(trades_file):
         return None
-        
+
     df = pd.read_csv(trades_file)
     if df.empty:
         return None
-        
-    # Standard CBOT Soybean Oil contract details:
-    # 1 point (1.00 in price) = 100 ticks = $600 USD.
-    multiplier = 600.0
+
+    # Per-symbol contract point value (dollars per 1.00 price move). Resolved
+    # from asset_config (e.g. ZL=$600, ES=$50, GC=$100, CL=$1000, 6E=$125000).
+    multiplier = asset_config.point_value_for_dataset_symbol(symbol)
     
     total_trades = len(df)
     winning_trades = df[df['profit'] > 0]

@@ -16,7 +16,11 @@ import requests
 import pandas as pd
 import numpy as np
 
-QUESTDB_URL = "http://localhost:9000"
+import qdb_config
+
+# Resolved from QUESTDB_URL env var (default http://localhost:9000) so the same
+# code points at hosted QuestDB on a PaaS deploy. See qdb_config.py.
+QUESTDB_URL = qdb_config.QUESTDB_URL
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Timeframe key -> (QuestDB SAMPLE BY unit or None for native 1m, approx bucket
@@ -51,12 +55,15 @@ DEFAULT_BARS = 500
 # At/above this bucket size (daily+), default to the full available history.
 FULL_HISTORY_BUCKET = 86400
 
-MAX_CANDLES = 6000
+# Upper bound on candles returned to the frontend. Sized to hold ~15 trading
+# days of 1m bars (~21.6k) plus headroom, so the 1m "15-day from selected date"
+# and "max recent" views aren't truncated.
+MAX_CANDLES = 30000
 
 
 def _qexec(sql):
     url = f"{QUESTDB_URL}/exec?query={urllib.parse.quote(sql)}"
-    r = requests.get(url, timeout=60)
+    r = requests.get(url, auth=qdb_config.auth(), timeout=qdb_config.QUESTDB_TIMEOUT)
     r.raise_for_status()
     payload = r.json()
     if 'error' in payload:

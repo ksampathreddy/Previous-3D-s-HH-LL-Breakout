@@ -6,6 +6,13 @@ import time
 import os
 from datetime import datetime
 
+import asset_config
+import qdb_config
+
+# Default QuestDB endpoint, resolved from the QUESTDB_URL env var (default
+# http://localhost:9000) so backtests run against hosted QuestDB on a PaaS host.
+_DEFAULT_QUESTDB_URL = qdb_config.QUESTDB_URL
+
 # Per-symbol cache of the full 1-minute history, pre-grouped by UTC calendar
 # day. The backtest resolves entries/exits day-by-day; without this it would
 # issue one QuestDB query per trading day (~2.3s each, thousands of times). We
@@ -13,7 +20,7 @@ from datetime import datetime
 _FULL_1M_CACHE = {}
 
 
-def _load_full_1m(symbol, questdb_url="http://localhost:9000"):
+def _load_full_1m(symbol, questdb_url=None):
     """Fetch a symbol's entire 1m history once, grouped by UTC calendar day.
 
     Returns a dict {date -> per-day DataFrame sorted by ts}. Cached per symbol.
@@ -22,9 +29,11 @@ def _load_full_1m(symbol, questdb_url="http://localhost:9000"):
         return _FULL_1M_CACHE[symbol]
 
     query = f"select ts, open, high, low, close, volume from futures_1m where symbol = '{symbol}'"
-    url = f"{questdb_url}/exp?query={urllib.parse.quote(query)}"
     try:
-        df = pd.read_csv(url)
+        # Auth-aware fetch (works against secured / QuestDB Cloud nodes). The
+        # questdb_url arg is accepted for back-compat but qdb_config is the
+        # source of truth for URL + credentials.
+        df = qdb_config.exp_csv(query)
     except Exception as e:
         print(f"Error fetching 1m data for {symbol}: {e}")
         _FULL_1M_CACHE[symbol] = {}
@@ -52,7 +61,7 @@ def _load_full_1m(symbol, questdb_url="http://localhost:9000"):
     return by_day
 
 
-def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url="http://localhost:9000"):
+def fetch_1m_data_for_trading_day(symbol, trading_day, questdb_url=None):
     # Use UTC calendar days. Serve the requested day's 1m bars from the cached
     # full-history slice (identical to the prior per-day QuestDB query, but
     # without the per-call network round-trip).
@@ -282,6 +291,8 @@ def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3, ma
 def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
     # max_positions: None = unlimited concurrent positions; N = cap at N (1 = single).
     single_position = (max_positions == 1)
+    # Per-symbol dollar-per-point for the trades' USD pnl column.
+    mult = asset_config.point_value_for_dataset_symbol(symbol)
     trades = []
     active_trades = []
 
@@ -330,7 +341,7 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'exit_reason': reason,
                         'sl_price': sl,
                         'profit': exit_p - entry_price,
-                        'pnl': (exit_p - entry_price) * 600.0,
+                        'pnl': (exit_p - entry_price) * mult,
                         'duration_days': (exit_dt.date() - entry_dt.date()).days
                     })
                 else:
@@ -357,7 +368,7 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'exit_reason': reason,
                         'sl_price': sl,
                         'profit': entry_price - exit_p,
-                        'pnl': (entry_price - exit_p) * 600.0,
+                        'pnl': (entry_price - exit_p) * mult,
                         'duration_days': (exit_dt.date() - entry_dt.date()).days
                     })
                 else:
@@ -402,7 +413,7 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'exit_reason': res['exit_reason'],
                         'sl_price': res['sl_price'],
                         'profit': profit,
-                        'pnl': profit * 600.0,
+                        'pnl': profit * mult,
                         'duration_days': 0
                     })
                 else:
@@ -438,7 +449,7 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'exit_reason': res['exit_reason'],
                         'sl_price': res['sl_price'],
                         'profit': profit,
-                        'pnl': profit * 600.0,
+                        'pnl': profit * mult,
                         'duration_days': 0
                     })
                 else:
@@ -474,7 +485,7 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'exit_reason': res['exit_reason'],
                         'sl_price': res['sl_price'],
                         'profit': profit,
-                        'pnl': profit * 600.0,
+                        'pnl': profit * mult,
                         'duration_days': 0
                     })
                 else:

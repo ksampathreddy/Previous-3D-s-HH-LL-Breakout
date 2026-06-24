@@ -12,10 +12,14 @@ from datetime import datetime
 import questdb_api
 import backtest_strategy
 import calculate_financial_metrics
+import asset_config
 
-PORT = 8000
+# PORT is injected by most PaaS hosts (Render/Railway/Fly) via $PORT.
+PORT = int(os.environ.get('PORT', '8000'))
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
-RESULTS_DIR = os.path.join(DIRECTORY, 'results')
+# RESULTS_DIR can point at a mounted persistent disk so saved runs survive
+# redeploys (PaaS container filesystems are otherwise ephemeral).
+RESULTS_DIR = os.environ.get('RESULTS_DIR') or os.path.join(DIRECTORY, 'results')
 MANIFEST = os.path.join(RESULTS_DIR, 'runs.json')
 
 # ---- Background backtest job state ----
@@ -74,6 +78,46 @@ def _run_backtest_job(symbol, strategy, start, end, lookback, max_positions=None
     finally:
         RUN_LOCK.release()
 
+
+def _run_all_job(strategy, start, end, lookback, max_positions):
+    """Run the same backtest (current inputs) across every '.c.0' product and
+    register each in the manifest. Executed on a background thread; progress is
+    reported through RUN_STATE so the existing poller shows it."""
+    try:
+        symbols = questdb_api.get_c0_symbols()
+        total = len(symbols)
+        done = 0
+        for i, sym in enumerate(symbols, 1):
+            RUN_STATE.update(status='running',
+                             message=f'[{i}/{total}] {sym} …', detail=None)
+            try:
+                res = backtest_strategy.run_and_save(
+                    sym, breakout_type=strategy, start_date=start, end_date=end,
+                    lookback=lookback, max_positions=max_positions)
+                metrics = calculate_financial_metrics.calculate_financial_performance(
+                    os.path.join(RESULTS_DIR, res['trades_file']), sym,
+                    strategy, res['start_date'], res['end_date']) or {}
+                _append_run({
+                    **res, 'strategy': strategy,
+                    'requested_start': start, 'requested_end': end,
+                    'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'metrics': metrics,
+                })
+                done += 1
+            except Exception as e:
+                RUN_STATE.update(message=f'[{i}/{total}] {sym} skipped: {e}')
+            finally:
+                # Free the per-symbol 1m cache so memory stays bounded.
+                backtest_strategy._FULL_1M_CACHE.pop(sym, None)
+        RUN_STATE.update(status='done',
+                         message=f'Done: ran {done}/{total} products ({strategy})',
+                         detail=None)
+    except Exception as e:
+        RUN_STATE.update(status='error', message=f'Error: {e}', detail=None)
+    finally:
+        RUN_LOCK.release()
+
+
 class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     """Serves static files (no-cache) plus a /api/candles JSON endpoint."""
     def log_message(self, format, *args):
@@ -104,6 +148,12 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({'symbols': questdb_api.get_c0_symbols()})
             except Exception as e:
                 self._send_json({'error': str(e)}, status=500)
+            return
+
+        if parsed.path == '/api/point_value':
+            sym = qs.get('symbol', ['ZL.c.0'])[0]
+            self._send_json({'symbol': sym,
+                             'point_value': asset_config.point_value_for_dataset_symbol(sym)})
             return
 
         if parsed.path == '/api/candles':
@@ -143,6 +193,29 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             threading.Thread(target=_run_backtest_job,
                              args=(symbol, strategy, start, end, lookback, max_positions), daemon=True).start()
             self._send_json({'status': 'running', 'message': f'Started backtest for {symbol}'})
+            return
+
+        if parsed.path == '/api/run_all':
+            # Run the current inputs across every '.c.0' product (one job at a time).
+            if not RUN_LOCK.acquire(blocking=False):
+                self._send_json({'status': 'busy', 'message': RUN_STATE['message']})
+                return
+            strategy = qs.get('strategy', ['max_unlimited'])[0]
+            start = qs.get('start', [None])[0]
+            end = qs.get('end', [None])[0]
+            try:
+                lookback = max(1, int(qs.get('lookback', ['3'])[0]))
+            except ValueError:
+                lookback = 3
+            max_positions = None
+            if strategy == 'max_n':
+                try:
+                    max_positions = max(1, int(qs.get('max_positions', ['5'])[0]))
+                except ValueError:
+                    max_positions = 5
+            threading.Thread(target=_run_all_job,
+                             args=(strategy, start, end, lookback, max_positions), daemon=True).start()
+            self._send_json({'status': 'running', 'message': 'Started backtest for ALL products'})
             return
 
         if parsed.path == '/api/run_status':
@@ -189,11 +262,14 @@ def main():
     
     # Wait a moment for server to bind and start
     time.sleep(1.0)
-    
-    # Open the browser
+
+    # Open the browser — skipped on a headless host (set HEADLESS=1 on PaaS).
     url = f"http://localhost:{PORT}/visualizer.html"
-    print(f"Opening browser to {url}...")
-    webbrowser.open(url)
+    if not os.environ.get('HEADLESS'):
+        print(f"Opening browser to {url}...")
+        webbrowser.open(url)
+    else:
+        print(f"Headless mode — serving at port {PORT}; open /visualizer.html")
     
     # Keep main thread alive so the daemon server continues running
     try:
