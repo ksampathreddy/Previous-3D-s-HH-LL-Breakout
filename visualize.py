@@ -1,4 +1,5 @@
 import os
+import io
 import sys
 import json
 import webbrowser
@@ -13,6 +14,7 @@ import questdb_api
 import backtest_strategy
 import calculate_financial_metrics
 import asset_config
+import contract_roll
 
 # PORT is injected by most PaaS hosts (Render/Railway/Fly) via $PORT.
 PORT = int(os.environ.get('PORT', '8000'))
@@ -26,6 +28,14 @@ MANIFEST = os.path.join(RESULTS_DIR, 'runs.json')
 RUN_STATE = {'status': 'idle', 'message': 'Ready', 'detail': None}
 RUN_LOCK = threading.Lock()
 MANIFEST_LOCK = threading.Lock()
+
+# In-memory results (NO files are written to disk). Each computed backtest is
+# held here only until it's served to the webpage / overwritten by the next run
+# — compute-on-demand, not a persistent cache. `single` holds the full last
+# single-product result (trades + metrics); `all` holds the last all-products
+# summary rows. Guarded by RESULT_LOCK.
+RESULT_LOCK = threading.Lock()
+LAST = {'single': None, 'all': None}
 
 
 def _load_runs():
@@ -49,68 +59,69 @@ def _append_run(record):
             json.dump(runs, f, indent=2)
 
 
-def _run_backtest_job(symbol, strategy, start, end, lookback, max_positions=None):
-    """Run a backtest for one symbol/strategy, compute its financial metrics,
-    and register it in the run manifest. Executed on a background thread."""
+def _run_backtest_job(symbol, strategy, start, end, lookback, max_positions=None,
+                      vwap_breach='high', roll=False, exit_days_before=0, roll_carry=False):
+    """Compute a backtest for one symbol/strategy fully IN MEMORY (no files) and
+    stash it in LAST['single'] so the webpage can fetch it as JSON. Executed on a
+    background thread."""
     try:
         RUN_STATE.update(status='running', message=f'Running backtest for {symbol}…', detail=None)
-        res = backtest_strategy.run_and_save(symbol, breakout_type=strategy,
-                                             start_date=start, end_date=end, lookback=lookback,
-                                             max_positions=max_positions)
-        RUN_STATE.update(message=f'Computing performance metrics for {symbol}…')
-        metrics = calculate_financial_metrics.calculate_financial_performance(
-            os.path.join(RESULTS_DIR, res['trades_file']), symbol,
-            'Max Breakout Unlimited', res['start_date'], res['end_date']) or {}
-        record = {
-            **res,
-            'strategy': strategy,
-            'requested_start': start, 'requested_end': end,
-            'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            'metrics': metrics,
-        }
-        _append_run(record)
+        result = backtest_strategy.run_backtest_inmemory(
+            symbol, breakout_type=strategy, start_date=start, end_date=end, lookback=lookback,
+            max_positions=max_positions, vwap_breach=vwap_breach,
+            roll=roll, exit_days_before=exit_days_before, roll_carry=roll_carry)
+        with RESULT_LOCK:
+            LAST['single'] = result
+        # Keep the status payload small — the full result (incl. trade rows) is
+        # served separately via /api/result.
+        summary = {k: result[k] for k in (
+            'symbol', 'strategy', 'lookback', 'max_positions', 'vwap_breach',
+            'roll', 'exit_days_before', 'trades', 'start_date', 'end_date', 'duration_sec')}
         RUN_STATE.update(status='done',
-                         message=f"Done: {res['trades']} trades "
-                                 f"({res['start_date']} -> {res['end_date']}, {res['duration_sec']}s)",
-                         detail=record)
+                         message=f"Done: {result['trades']} trades "
+                                 f"({result['start_date']} -> {result['end_date']}, {result['duration_sec']}s)",
+                         detail=summary)
     except Exception as e:
         RUN_STATE.update(status='error', message=f'Error: {e}', detail=None)
     finally:
+        contract_roll.clear_cache()
         RUN_LOCK.release()
 
 
-def _run_all_job(strategy, start, end, lookback, max_positions):
-    """Run the same backtest (current inputs) across every '.c.0' product and
-    register each in the manifest. Executed on a background thread; progress is
-    reported through RUN_STATE so the existing poller shows it."""
+def _run_all_job(strategy, start, end, lookback, max_positions, vwap_breach='high', roll=False,
+                 exit_days_before=0, roll_carry=False):
+    """Compute the same backtest (current inputs) across every '.c.0' product IN
+    MEMORY (no files) and stash the per-product summary rows in LAST['all'] for
+    the comparison table. Executed on a background thread; progress is reported
+    through RUN_STATE so the existing poller shows it."""
     try:
         symbols = questdb_api.get_c0_symbols()
         total = len(symbols)
-        done = 0
+        rows = []
         for i, sym in enumerate(symbols, 1):
             RUN_STATE.update(status='running',
                              message=f'[{i}/{total}] {sym} …', detail=None)
             try:
-                res = backtest_strategy.run_and_save(
+                result = backtest_strategy.run_backtest_inmemory(
                     sym, breakout_type=strategy, start_date=start, end_date=end,
-                    lookback=lookback, max_positions=max_positions)
-                metrics = calculate_financial_metrics.calculate_financial_performance(
-                    os.path.join(RESULTS_DIR, res['trades_file']), sym,
-                    strategy, res['start_date'], res['end_date']) or {}
-                _append_run({
-                    **res, 'strategy': strategy,
-                    'requested_start': start, 'requested_end': end,
-                    'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    'metrics': metrics,
-                })
-                done += 1
+                    lookback=lookback, max_positions=max_positions, vwap_breach=vwap_breach,
+                    roll=roll, exit_days_before=exit_days_before, roll_carry=roll_carry)
+                # Summary only (no trade rows) — keeps the comparison table light.
+                row = {k: result[k] for k in (
+                    'symbol', 'strategy', 'lookback', 'max_positions', 'vwap_breach',
+                    'roll', 'exit_days_before', 'trades', 'start_date', 'end_date')}
+                row['metrics'] = result['metrics']
+                rows.append(row)
             except Exception as e:
                 RUN_STATE.update(message=f'[{i}/{total}] {sym} skipped: {e}')
             finally:
-                # Free the per-symbol 1m cache so memory stays bounded.
+                # Free per-symbol 1m caches so memory stays bounded.
                 backtest_strategy._FULL_1M_CACHE.pop(sym, None)
+                contract_roll.clear_cache()
+        with RESULT_LOCK:
+            LAST['all'] = rows
         RUN_STATE.update(status='done',
-                         message=f'Done: ran {done}/{total} products ({strategy})',
+                         message=f'Done: ran {len(rows)}/{total} products ({strategy})',
                          detail=None)
     except Exception as e:
         RUN_STATE.update(status='error', message=f'Error: {e}', detail=None)
@@ -139,13 +150,28 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_bytes(self, body, content_type, filename, status=200):
+        """Stream an in-memory file (CSV/XLSX) as a download — nothing is written
+        to disk; the bytes are generated on the fly and sent straight to the
+        browser."""
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
         if parsed.path == '/api/symbols':
             try:
-                self._send_json({'symbols': questdb_api.get_c0_symbols()})
+                syms = questdb_api.get_c0_symbols()
+                items = [{'symbol': s, 'label': asset_config.label_for_dataset_symbol(s)}
+                         for s in syms]
+                items.sort(key=lambda x: x['label'])   # group by exchange
+                self._send_json({'symbols': syms, 'items': items})
             except Exception as e:
                 self._send_json({'error': str(e)}, status=500)
             return
@@ -164,8 +190,41 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     start=qs.get('start', [None])[0],
                     end=qs.get('end', [None])[0],
                     lookback=int(qs.get('lookback', ['3'])[0]),
+                    contract=(qs.get('contract', [None])[0] or None),
                 )
                 self._send_json(data)
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=500)
+            return
+
+        if parsed.path == '/api/contracts':
+            # Ordered list of a product's underlying contracts (for the selector).
+            try:
+                self._send_json({'contracts': questdb_api.get_contracts(
+                    qs.get('symbol', ['ZL.c.0'])[0])})
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=500)
+            return
+
+        if parsed.path == '/api/schedule':
+            # Per-contract roll schedule (FND/official close + force-close date) so
+            # the chart can draw the delivery-avoidance lines. force_close depends
+            # on the early-exit buffer (days before close).
+            try:
+                sym = qs.get('symbol', ['ZL.c.0'])[0]
+                try:
+                    exit_days = max(0, int(qs.get('exit_days', ['1'])[0]))
+                except ValueError:
+                    exit_days = 1
+                root = str(sym).split('.')[0]
+                segs = contract_roll.build_schedule(root, exit_days_before=exit_days)
+                rows = [{'contract': s['contract'],
+                         'activation': s['activation'].isoformat(),
+                         'blackout': s['blackout'].isoformat(),
+                         'force_close': s['stop'].isoformat(),
+                         'fnd': s['official_stop'].isoformat()} for s in segs]
+                self._send_json({'symbol': sym, 'exit_days': exit_days,
+                                 'rule': contract_roll.stop_rule_text(root), 'schedule': rows})
             except Exception as e:
                 self._send_json({'error': str(e)}, status=500)
             return
@@ -175,6 +234,9 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             if not RUN_LOCK.acquire(blocking=False):
                 self._send_json({'status': 'busy', 'message': RUN_STATE['message']})
                 return
+            # Flip to 'running' SYNCHRONOUSLY (before the thread starts) so a client
+            # poll can't see the previous run's stale 'done' and adopt its result.
+            RUN_STATE.update(status='running', message='Starting…', detail=None)
             symbol = qs.get('symbol', ['ZL.c.0'])[0]
             strategy = qs.get('strategy', ['max_unlimited'])[0]
             start = qs.get('start', [None])[0]
@@ -190,8 +252,21 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     max_positions = max(1, int(qs.get('max_positions', ['5'])[0]))
                 except ValueError:
                     max_positions = 5
+            # VWAP-breach entry mode: 'high' (intrabar) or 'close' (next-bar fill).
+            vwap_breach = 'close' if qs.get('vwap_breach', ['high'])[0] == 'close' else 'high'
+            # Roll-aware: drive the backtest per contract (FND/expiry rolls).
+            roll = qs.get('roll', ['0'])[0] in ('1', 'true', 'True')
+            # Early-exit buffer: force-close all positions this many business days
+            # before each contract's official close (FND/LTD) to avoid delivery.
+            try:
+                exit_days_before = max(0, int(qs.get('exit_days', ['0'])[0]))
+            except ValueError:
+                exit_days_before = 0
+            # Position-carry rollover: re-open the same-bias position in the next
+            # contract when a position is force-closed at the roll.
+            roll_carry = qs.get('roll_carry', ['0'])[0] in ('1', 'true', 'True')
             threading.Thread(target=_run_backtest_job,
-                             args=(symbol, strategy, start, end, lookback, max_positions), daemon=True).start()
+                             args=(symbol, strategy, start, end, lookback, max_positions, vwap_breach, roll, exit_days_before, roll_carry), daemon=True).start()
             self._send_json({'status': 'running', 'message': f'Started backtest for {symbol}'})
             return
 
@@ -200,6 +275,7 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             if not RUN_LOCK.acquire(blocking=False):
                 self._send_json({'status': 'busy', 'message': RUN_STATE['message']})
                 return
+            RUN_STATE.update(status='running', message='Starting all-products run…', detail=None)
             strategy = qs.get('strategy', ['max_unlimited'])[0]
             start = qs.get('start', [None])[0]
             end = qs.get('end', [None])[0]
@@ -213,8 +289,15 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     max_positions = max(1, int(qs.get('max_positions', ['5'])[0]))
                 except ValueError:
                     max_positions = 5
+            vwap_breach = 'close' if qs.get('vwap_breach', ['high'])[0] == 'close' else 'high'
+            roll = qs.get('roll', ['0'])[0] in ('1', 'true', 'True')
+            try:
+                exit_days_before = max(0, int(qs.get('exit_days', ['0'])[0]))
+            except ValueError:
+                exit_days_before = 0
+            roll_carry = qs.get('roll_carry', ['0'])[0] in ('1', 'true', 'True')
             threading.Thread(target=_run_all_job,
-                             args=(strategy, start, end, lookback, max_positions), daemon=True).start()
+                             args=(strategy, start, end, lookback, max_positions, vwap_breach, roll, exit_days_before, roll_carry), daemon=True).start()
             self._send_json({'status': 'running', 'message': 'Started backtest for ALL products'})
             return
 
@@ -222,15 +305,69 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(RUN_STATE)
             return
 
+        if parsed.path == '/api/result':
+            # The full last single-product result (trades + metrics), in memory.
+            with RESULT_LOCK:
+                self._send_json(LAST['single'] or {})
+            return
+
+        if parsed.path == '/api/result_files':
+            # A product's STORED trades read from results/<PRODUCT>/<contract>/*.csv
+            # — instant display, never blocked by a running backtest.
+            try:
+                sym = qs.get('symbol', ['ZL.c.0'])[0]
+                self._send_json(backtest_strategy.read_product_result(sym) or {})
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=500)
+            return
+
+        if parsed.path == '/api/result_all':
+            # The last all-products summary rows (no trade rows), in memory; falls
+            # back to reading the stored per-contract CSVs so the comparison table
+            # survives a server restart.
+            with RESULT_LOCK:
+                rows = LAST['all']
+            if not rows:
+                try:
+                    rows = backtest_strategy.read_all_summaries()
+                except Exception:
+                    rows = []
+            self._send_json({'rows': rows or []})
+            return
+
+        if parsed.path == '/api/export':
+            # Build a CSV/XLSX from the in-memory result and stream it — no file
+            # is ever written to the project folder.
+            fmt = (qs.get('fmt', ['csv'])[0] or 'csv').lower()
+            with RESULT_LOCK:
+                result = LAST['single']
+            if not result or not result.get('trade_rows'):
+                self._send_json({'error': 'No computed result to export. Run a backtest first.'}, status=404)
+                return
+            import pandas as pd
+            df = pd.DataFrame(result['trade_rows'])
+            metrics = result.get('metrics') or {}
+            df_metrics = pd.DataFrame(list(metrics.items()), columns=['Metric', 'Value'])
+            base = (f"{result['symbol']}_{result['strategy']}_lb{result['lookback']}"
+                    f"{'_roll' if result.get('roll') else ''}"
+                    f"{('_x' + str(result['exit_days_before'])) if result.get('exit_days_before') else ''}")
+            if fmt == 'xlsx':
+                buf = io.BytesIO()
+                with pd.ExcelWriter(buf, engine='openpyxl') as xl:
+                    df.to_excel(xl, sheet_name='Trades', index=False)
+                    df_metrics.to_excel(xl, sheet_name='Performance', index=False)
+                self._send_bytes(buf.getvalue(),
+                                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                                 f'{base}.xlsx')
+            else:
+                self._send_bytes(df.to_csv(index=False).encode('utf-8'),
+                                 'text/csv', f'{base}_trades.csv')
+            return
+
         if parsed.path == '/api/runs':
-            runs = _load_runs()
-            symbol = qs.get('symbol', [None])[0]
-            strategy = qs.get('strategy', [None])[0]
-            if symbol:
-                runs = [r for r in runs if r.get('symbol') == symbol]
-            if strategy:
-                runs = [r for r in runs if r.get('strategy') == strategy]
-            self._send_json({'runs': runs})
+            # Manifest removed (no files are stored). Kept as an empty stub so any
+            # stale client poll degrades gracefully.
+            self._send_json({'runs': []})
             return
 
         # Fall back to static file serving

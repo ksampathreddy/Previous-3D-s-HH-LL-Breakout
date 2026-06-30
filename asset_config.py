@@ -236,3 +236,35 @@ def point_value_for_dataset_symbol(symbol: str) -> float:
         return pv
     print(f"  ⚠ {symbol} (root '{root}') not in ASSET_POINT_VALUES — defaulting to $1/point")
     return 1.0
+
+
+_ROOT_EXCHANGES = None
+
+
+def _root_exchanges() -> dict:
+    """Build {root_ticker -> exchange} from ASSET_POINT_VALUES keys once.
+    e.g. 'COMEX_GC1!' -> {'GC': 'COMEX'}, 'CME_MINI_ES1!' -> {'ES': 'CME'}."""
+    global _ROOT_EXCHANGES
+    if _ROOT_EXCHANGES is None:
+        m = {}
+        for key in ASSET_POINT_VALUES:
+            if key.endswith("1!"):
+                root = key[:-2].split("_")[-1]   # 'CME_MINI_ES1!' -> 'ES'
+                exch = key.split("_")[0]         # 'CME_MINI_ES1!' -> 'CME'
+                m.setdefault(root, exch)
+        _ROOT_EXCHANGES = m
+    return _ROOT_EXCHANGES
+
+
+def exchange_for_dataset_symbol(symbol: str) -> str:
+    """Exchange code for a futures_1m symbol (e.g. 'GC.c.0' -> 'COMEX')."""
+    root = str(symbol).split(".")[0]
+    return _root_exchanges().get(root, "")
+
+
+def label_for_dataset_symbol(symbol: str) -> str:
+    """Display label '<EXCHANGE>_<ROOT>' for a futures_1m symbol, with the
+    '.c.0' continuous suffix dropped (e.g. 'GC.c.0' -> 'COMEX_GC')."""
+    root = str(symbol).split(".")[0]
+    exch = _root_exchanges().get(root)
+    return f"{exch}_{root}" if exch else root

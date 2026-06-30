@@ -4,6 +4,8 @@ import urllib.parse
 import requests
 import time
 import os
+import re
+import json
 from datetime import datetime
 
 import asset_config
@@ -87,7 +89,7 @@ def compute_vwap(df_1m):
     return df
 
 
-def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger=None, long_sl=None, short_sl=None, df_1m=None, not_before=None):
+def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger=None, long_sl=None, short_sl=None, df_1m=None, not_before=None, vwap_breach='high'):
     if df_1m is None or df_1m.empty:
         df_1m = fetch_1m_data_for_trading_day(symbol, trading_day)
         
@@ -106,10 +108,17 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
     # Two-step entry:
     #   Step 1 - Signal: the live price breaches the daily breakout trigger level.
     #   Step 2 - Entry : AFTER the signal is generated, the current live price breaches
-    #            the 1-minute VWAP (long -> price crosses above VWAP, short -> below).
+    #            the 1-minute VWAP. The breach test depends on vwap_breach:
+    #              'high'  -> intrabar breach (long: high>VWAP, short: low<VWAP);
+    #                         fills on the SAME minute bar.
+    #              'close' -> breach confirmed by the bar CLOSE (long: close>VWAP,
+    #                         short: close<VWAP); the entry then fills on the NEXT bar.
     # A signal, once generated, stays active for the rest of the trading day.
     long_signal = False
     short_signal = False
+    # In 'close' mode, holds the side ('Long'/'Short') confirmed on the prior bar
+    # and waiting to fill on the next minute.
+    pending_entry = None
 
     # Iterate over NumPy arrays rather than DataFrame.iterrows(): iterrows builds
     # a fresh pandas Series per bar and dominated runtime. Timestamps stay as
@@ -117,6 +126,7 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
     opens = df_1m['open'].to_numpy()
     highs = df_1m['high'].to_numpy()
     lows = df_1m['low'].to_numpy()
+    closes = df_1m['close'].to_numpy()
     vwaps = df_1m['vwap'].to_numpy()
     ts_list = df_1m['ts'].tolist()
 
@@ -124,6 +134,7 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
         m_open = opens[i]
         m_high = highs[i]
         m_low = lows[i]
+        m_close = closes[i]
         m_vwap = vwaps[i]
         m_ts = ts_list[i]
 
@@ -133,44 +144,55 @@ def resolve_same_day_trade(symbol, trading_day, long_trigger=None, short_trigger
             continue
 
         if position is None:
-            # Step 1: signal generation - live price breaches the breakout trigger.
-            if long_trigger is not None and m_high > long_trigger:
-                long_signal = True
-            if short_trigger is not None and m_low < short_trigger:
-                short_signal = True
+            # 'close' mode: a breach confirmed on the PRIOR bar fills on THIS bar
+            # (the next minute), using the same gap-aware open-vs-VWAP rule below.
+            if pending_entry is not None:
+                position = pending_entry
+                pending_entry = None
+                entry_time = m_ts
+            else:
+                # Step 1: signal generation - live price breaches the breakout trigger.
+                if long_trigger is not None and m_high > long_trigger:
+                    long_signal = True
+                if short_trigger is not None and m_low < short_trigger:
+                    short_signal = True
 
-            # Step 2: entry taken only after the signal, when the live price breaches
-            # the 1-minute VWAP (long -> high crosses above VWAP, short -> low crosses
-            # below VWAP). Entry fills at the VWAP breach level, unless the bar gaps
-            # through VWAP (opens beyond it), in which case it fills pessimistically
-            # at the bar open.
-            long_broken = long_signal and m_high > m_vwap
-            short_broken = short_signal and m_low < m_vwap
-
-            if long_broken and short_broken:
-                # A bar can straddle VWAP; take the side with the larger breach.
-                if (m_high - m_vwap) >= (m_vwap - m_low):
-                    position = 'Long'
+                # Step 2: entry confirmation against the 1-minute VWAP.
+                if vwap_breach == 'close':
+                    # Confirm on the bar CLOSE; arm the entry for the NEXT bar.
+                    # (close is a single value, so it can't straddle VWAP.)
+                    if long_signal and m_close > m_vwap:
+                        pending_entry = 'Long'
+                    elif short_signal and m_close < m_vwap:
+                        pending_entry = 'Short'
+                    # Nothing fills on the confirming bar itself.
+                    continue
                 else:
-                    position = 'Short'
-                entry_time = m_ts
-            elif long_broken:
-                position = 'Long'
-                entry_time = m_ts
-            elif short_broken:
-                position = 'Short'
-                entry_time = m_ts
+                    # 'high' mode: intrabar breach, fills on the SAME bar.
+                    long_broken = long_signal and m_high > m_vwap
+                    short_broken = short_signal and m_low < m_vwap
+                    if long_broken and short_broken:
+                        # A bar can straddle VWAP; take the side with the larger breach.
+                        position = 'Long' if (m_high - m_vwap) >= (m_vwap - m_low) else 'Short'
+                        entry_time = m_ts
+                    elif long_broken:
+                        position = 'Long'
+                        entry_time = m_ts
+                    elif short_broken:
+                        position = 'Short'
+                        entry_time = m_ts
+                    if position is None:
+                        continue   # no entry on this bar
 
+            # Fill price (shared by both modes): fill at VWAP, unless the bar gaps
+            # open beyond it, in which case fill pessimistically at the bar open.
             if position == 'Long':
-                # Gap-up (bar opens above VWAP): the VWAP level is unreachable,
-                # so take a pessimistic fill at the bar open.
                 entry_level = m_vwap
                 entry_price = m_open if m_open > m_vwap else m_vwap
-            elif position == 'Short':
-                # Gap-down (bar opens below VWAP): pessimistic fill at the bar open.
+            else:  # Short
                 entry_level = m_vwap
                 entry_price = m_open if m_open < m_vwap else m_vwap
-                
+
             # If we just entered, check if the same minute bar hits SL
             if position == 'Long':
                 sl_hit = m_low <= long_sl
@@ -266,7 +288,7 @@ def resolve_exit_day(position, entry_price, sl, date, symbol):
                 
     return sl, None, 'SL'
 
-def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3, max_positions=None):
+def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3, max_positions=None, vwap_breach='high'):
     """Dispatch by strategy variant.
 
     - 'max_unlimited': allow unlimited concurrent positions (pyramiding).
@@ -276,25 +298,44 @@ def run_backtest(df_daily, symbol, breakout_type='max_unlimited', lookback=3, ma
                        is taken on a signal day only while fewer than N are open.
     """
     if breakout_type == 'max_unlimited':
-        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=None)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=None, vwap_breach=vwap_breach)
     elif breakout_type == 'max_one':
-        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=1)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=1, vwap_breach=vwap_breach)
     elif breakout_type == 'max_n':
         n = int(max_positions) if max_positions else 0
         if n < 1:
             raise ValueError("max_n requires max_positions >= 1")
-        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=n)
+        return run_backtest_positions(df_daily, symbol, lookback=lookback, max_positions=n, vwap_breach=vwap_breach)
     else:
         raise ValueError(f"Unsupported breakout_type: {breakout_type}")
 
 
-def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
+def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None, vwap_breach='high',
+                           roll_entry_from=None, roll_no_entry_from=None, roll_force_close_on=None,
+                           seed_positions=None):
+    """Run the position-based breakout backtest over a daily series.
+
+    Roll-aware params (used when driving the backtest per contract; all are
+    'YYYY-MM-DD' strings or None):
+      roll_entry_from     - take no NEW entry before this date (contract not yet active)
+      roll_no_entry_from  - take no NEW entry on/after this date (pre-roll blackout)
+      roll_force_close_on - on this date, force-close every open position at the
+                            day's OPEN (reason 'ROLL') and stop processing further days
+      seed_positions      - list of biases ('Long'/'Short') carried in from the
+                            previous contract at the roll. They are OPENED on this
+                            contract's first active day at that day's OPEN, with the
+                            stop-loss computed on THIS contract's prev-`lookback`
+                            levels (so the SL belongs to the contract the position
+                            is now in). Used for position-carry rollover.
+    """
     # max_positions: None = unlimited concurrent positions; N = cap at N (1 = single).
     single_position = (max_positions == 1)
     # Per-symbol dollar-per-point for the trades' USD pnl column.
     mult = asset_config.point_value_for_dataset_symbol(symbol)
     trades = []
     active_trades = []
+    # Carry-over positions still need to be opened on the first active day.
+    seed_pending = list(seed_positions) if seed_positions else []
 
     for i in range(lookback, len(df_daily)):
         row = df_daily.iloc[i]
@@ -303,6 +344,26 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
         d_high = row['high']
         d_low = row['low']
         d_close = row['close']
+
+        # Roll force-close: liquidate every open position at this day's OPEN and
+        # end the contract (no trading past its stop date).
+        if roll_force_close_on is not None and date >= roll_force_close_on:
+            for active in active_trades:
+                pos = active['position']
+                ep = active['entry_price']
+                entry_dt = pd.to_datetime(active['entry_time'])
+                profit = (d_open - ep) if pos == 'Long' else (ep - d_open)
+                trades.append({
+                    'symbol': symbol, 'position': pos,
+                    'entry_time': active['entry_time'], 'entry_price': ep,
+                    'entry_level': active.get('entry_level'),
+                    'exit_time': f'{date}T00:00:00+00:00', 'exit_price': d_open,
+                    'exit_reason': 'ROLL', 'sl_price': active['sl'],
+                    'profit': profit, 'pnl': profit * mult,
+                    'duration_days': (pd.to_datetime(date).date() - entry_dt.date()).days,
+                })
+            active_trades = []
+            break
 
         prev_rows = df_daily.iloc[i-lookback:i]
         
@@ -376,6 +437,28 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
 
         active_trades = const_pending
 
+        # Position-carry rollover: open the positions carried in from the previous
+        # contract on this contract's first active day, at today's OPEN, with the
+        # stop-loss taken from THIS contract's prev-`lookback` levels. They are
+        # then managed (trailing SL / next roll) exactly like normal positions.
+        if seed_pending and (roll_entry_from is None or date >= roll_entry_from):
+            for bias in seed_pending:
+                active_trades.append({
+                    'symbol': symbol, 'position': bias,
+                    'entry_time': f'{date}T00:00:00+00:00',
+                    'entry_price': d_open, 'entry_level': d_open,
+                    'sl': (long_sl if bias == 'Long' else short_sl),
+                })
+            seed_pending = []
+
+        # Roll entry window: no NEW entry before the contract is active or once
+        # the pre-roll blackout has started (open positions keep being managed
+        # above; only new entries are gated).
+        if roll_entry_from is not None and date < roll_entry_from:
+            continue
+        if roll_no_entry_from is not None and date >= roll_no_entry_from:
+            continue
+
         # Position cap: take no new entry once the number of concurrent open
         # positions reaches the limit (max_positions=None means unlimited).
         if max_positions is not None and len(active_trades) >= max_positions:
@@ -397,7 +480,8 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                 short_trigger=short_trigger,
                 long_sl=long_sl,
                 short_sl=short_sl,
-                not_before=entry_not_before
+                not_before=entry_not_before,
+                vwap_breach=vwap_breach
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -433,7 +517,8 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                 short_trigger=None,
                 long_sl=long_sl,
                 short_sl=None,
-                not_before=entry_not_before
+                not_before=entry_not_before,
+                vwap_breach=vwap_breach
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -469,7 +554,8 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                 short_trigger=short_trigger,
                 long_sl=None,
                 short_sl=short_sl,
-                not_before=entry_not_before
+                not_before=entry_not_before,
+                vwap_breach=vwap_breach
             )
             if res is not None:
                 if res['exit_price'] is not None:
@@ -498,6 +584,77 @@ def run_backtest_positions(df_daily, symbol, lookback=3, max_positions=None):
                         'sl': short_sl,
                     })
     return pd.DataFrame(trades)
+
+
+def run_backtest_rolled(root, breakout_type='max_unlimited', lookback=3, max_positions=None,
+                        vwap_breach='high', blackout_days=3, exit_days_before=0, roll_carry=False):
+    """Roll-aware backtest: drive the strategy contract-by-contract.
+
+    For each contract in the product's roll schedule, trade only within its
+    active window, force-close `exit_days_before` business days before its
+    official close (FND for physically-delivered products, else LTD) to avoid
+    delivery, and compute breakout levels + VWAP on that contract's own bars
+    (sourced from .c.0/.c.1 via `expiry_symbol`).
+
+    roll_carry=False: positions do NOT carry across a roll — each contract starts
+    flat and trades its own signals (the position is simply closed at the roll).
+    roll_carry=True : when a position is force-closed at the roll, an equivalent
+    SAME-bias position is opened in the NEXT contract (at its open on the roll
+    date), with the stop-loss computed on that next contract. The carry chains
+    through successive contracts. Returns the concatenated trades.
+    """
+    import contract_roll
+    if breakout_type == 'max_unlimited':
+        cap = None
+    elif breakout_type == 'max_one':
+        cap = 1
+    elif breakout_type == 'max_n':
+        cap = int(max_positions) if max_positions else 0
+        if cap < 1:
+            raise ValueError("max_n requires max_positions >= 1")
+    else:
+        raise ValueError(f"Unsupported breakout_type: {breakout_type}")
+
+    symbol = f'{root}.c.0'
+    schedule = contract_roll.build_schedule(root, blackout_days=blackout_days,
+                                            exit_days_before=exit_days_before)
+    parts = []
+    seed = None   # biases carried into the next contract (position-carry rollover)
+    try:
+        for seg in schedule:
+            by_day = contract_roll.load_contract_1m(root, seg['contract'])
+            if not by_day:
+                continue
+            daily = contract_roll.daily_from_1m(by_day)
+            if len(daily) <= lookback:
+                continue
+            # Hijack the per-symbol 1m cache so the resolvers (which fetch by
+            # `symbol`) read THIS contract's bars instead of the continuous feed.
+            _FULL_1M_CACHE[symbol] = by_day
+            t = run_backtest_positions(
+                daily, symbol, lookback=lookback, max_positions=cap, vwap_breach=vwap_breach,
+                roll_entry_from=seg['activation'].strftime('%Y-%m-%d'),
+                roll_no_entry_from=seg['blackout'].strftime('%Y-%m-%d'),
+                roll_force_close_on=seg['stop'].strftime('%Y-%m-%d'),
+                seed_positions=(seed if roll_carry else None),
+            )
+            if not t.empty:
+                t = t.copy()
+                t['contract'] = seg['contract']
+                parts.append(t)
+                # Carry the positions force-closed at THIS roll into the next
+                # contract (they include any seeds that survived to the roll).
+                if roll_carry:
+                    rolled = t[t['exit_reason'] == 'ROLL']
+                    seed = rolled['position'].tolist() if not rolled.empty else None
+            elif roll_carry:
+                seed = None
+    finally:
+        # Drop only the hijack entry; the per-contract cache is kept so the other
+        # configs of this product reuse it (caller clears it per product).
+        _FULL_1M_CACHE.pop(symbol, None)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
 
 def calculate_metrics(df_trades, start_date, end_date):
     if df_trades is None or df_trades.empty:
@@ -563,40 +720,35 @@ RESULTS_DIR = os.path.join(BASE_DIR, 'results')
 
 
 def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_date=None,
-                 results_dir=RESULTS_DIR, run_id=None, lookback=3, max_positions=None):
+                 results_dir=RESULTS_DIR, run_id=None, lookback=3, max_positions=None,
+                 vwap_breach='high', roll=False, blackout_days=3, exit_days_before=0):
     """Run the backtest for one symbol/strategy and save outputs to results_dir.
 
-    Optional start_date/end_date ('YYYY-MM-DD') limit the backtest window. A
-    3-day lead-in before start_date is retained so the breakout triggers/stops
-    are valid from the first in-range day.
+    When roll=True, the backtest is driven contract-by-contract with the roll
+    calendar. Every open position is force-closed `exit_days_before` business
+    days before each contract's official close (FND for physical products, else
+    LTD) to avoid delivery; new entries stop `blackout_days` before that
+    force-close; levels/VWAP are computed on each contract's own bars. The date
+    window is ignored in roll mode — it always runs full history.
 
-    Output CSVs are named after the inputs (symbol, strategy, lookback, and the
-    resolved date range), so the filename itself describes the run. Re-running
-    identical inputs replaces the same files (the result is deterministic);
-    different inputs produce different files that are kept side by side.
-    Returns a summary dict including run_id and bare filenames.
+    Otherwise the continuous-series path runs, optionally limited by
+    start_date/end_date ('YYYY-MM-DD') with a `lookback`-day lead-in.
+
+    Output CSVs are named after the inputs, so the filename itself describes the
+    run. Re-running identical inputs replaces the same files. Returns a summary
+    dict including run_id and bare filenames.
     """
     os.makedirs(results_dir, exist_ok=True)
 
-    daily_file = os.path.join(BASE_DIR, f"{symbol}_daily.csv")
-    if not os.path.exists(daily_file):
-        raise FileNotFoundError(f"{daily_file} not found. Run aggregate_zl_data.py first.")
+    # Normalize the VWAP-breach mode and tag it into the slug only for the
+    # non-default 'close' variant, so existing 'high' run files keep their names.
+    vwap_breach = 'close' if str(vwap_breach).lower() == 'close' else 'high'
+    vw_tag = '_vwclose' if vwap_breach == 'close' else ''
+    # Roll early-exit buffer (business days before FND/LTD). Tag it into the slug
+    # only when non-zero, so existing run filenames are unchanged.
+    exit_days_before = max(0, int(exit_days_before or 0))
+    ex_tag = f'_x{exit_days_before}' if (roll and exit_days_before) else ''
 
-    df_daily = pd.read_csv(daily_file).sort_values('trading_day').reset_index(drop=True)
-
-    # Apply the date window, keeping `lookback` prior days as lead-in for the triggers.
-    if start_date:
-        idx = df_daily.index[df_daily['trading_day'] >= str(start_date)]
-        if len(idx):
-            df_daily = df_daily.iloc[max(0, idx[0] - lookback):].reset_index(drop=True)
-    if end_date:
-        df_daily = df_daily[df_daily['trading_day'] <= str(end_date)].reset_index(drop=True)
-
-    win_start = df_daily['trading_day'].min()
-    win_end = df_daily['trading_day'].max()
-
-    # For max_n the cap N is part of the identity, so it appears in the slug, e.g.
-    #   ZL.c.0_max_n5_lb3_2020-05-04_to_2026-04-29
     if breakout_type == 'max_n':
         n = int(max_positions) if max_positions else 0
         if n < 1:
@@ -606,31 +758,246 @@ def run_and_save(symbol, breakout_type='max_unlimited', start_date=None, end_dat
         n = 1 if breakout_type == 'max_one' else None
         bo_tag = breakout_type
 
-    # Build an input-based slug for the run id + filenames, e.g.
-    #   ZL.c.0_max_one_lb3_2020-05-04_to_2026-04-29
-    if run_id is None:
-        run_id = f"{bo_tag}_lb{lookback}_{win_start}_to_{win_end}"
+    if roll:
+        # Roll-aware path: drive per contract over full history.
+        root = str(symbol).split('.')[0]
+        t0 = time.time()
+        df_trades = run_backtest_rolled(root, breakout_type=breakout_type, lookback=lookback,
+                                        max_positions=max_positions, vwap_breach=vwap_breach,
+                                        blackout_days=blackout_days, exit_days_before=exit_days_before)
+        duration = time.time() - t0
+        if not df_trades.empty:
+            et = pd.to_datetime(df_trades['entry_time'])
+            win_start, win_end = et.min().strftime('%Y-%m-%d'), et.max().strftime('%Y-%m-%d')
+        else:
+            win_start = win_end = ''
+        if run_id is None:
+            run_id = f"{bo_tag}_lb{lookback}{vw_tag}{ex_tag}_roll_{win_start}_to_{win_end}"
+    else:
+        daily_file = os.path.join(BASE_DIR, f"{symbol}_daily.csv")
+        if not os.path.exists(daily_file):
+            raise FileNotFoundError(f"{daily_file} not found. Run aggregate_zl_data.py first.")
+
+        df_daily = pd.read_csv(daily_file).sort_values('trading_day').reset_index(drop=True)
+
+        # Apply the date window, keeping `lookback` prior days as lead-in.
+        if start_date:
+            idx = df_daily.index[df_daily['trading_day'] >= str(start_date)]
+            if len(idx):
+                df_daily = df_daily.iloc[max(0, idx[0] - lookback):].reset_index(drop=True)
+        if end_date:
+            df_daily = df_daily[df_daily['trading_day'] <= str(end_date)].reset_index(drop=True)
+
+        win_start = df_daily['trading_day'].min()
+        win_end = df_daily['trading_day'].max()
+
+        if run_id is None:
+            run_id = f"{bo_tag}_lb{lookback}{vw_tag}_{win_start}_to_{win_end}"
+
+        t0 = time.time()
+        df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type,
+                                 lookback=lookback, max_positions=max_positions,
+                                 vwap_breach=vwap_breach)
+        duration = time.time() - t0
+
     base = f"{symbol}_{run_id}"
-
-    t0 = time.time()
-    df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type,
-                             lookback=lookback, max_positions=max_positions)
-    duration = time.time() - t0
-
     trades_name = f"{base}_trades.csv"
     perf_name = f"{base}_performance.csv"
+    excel_name = f"{base}.xlsx"
+    df_metrics = calculate_metrics(df_trades, win_start or '2000-01-01', win_end or '2000-01-02')
+    # CSV remains the canonical format the webpage reads (trades chart + table).
     df_trades.to_csv(os.path.join(results_dir, trades_name), index=False)
-    df_metrics = calculate_metrics(df_trades, win_start, win_end)
     df_metrics.to_csv(os.path.join(results_dir, perf_name), index=False)
+    # Also store one Excel workbook per run (Trades + Performance sheets) for
+    # offline use/download. Never let an Excel hiccup fail the run — the CSVs
+    # (which drive the visualization) are already on disk.
+    try:
+        with pd.ExcelWriter(os.path.join(results_dir, excel_name), engine='openpyxl') as xl:
+            (df_trades if not df_trades.empty else pd.DataFrame([{'note': 'no trades'}])
+             ).to_excel(xl, sheet_name='Trades', index=False)
+            df_metrics.to_excel(xl, sheet_name='Performance', index=False)
+    except Exception as e:
+        print(f"Excel export skipped for {base}: {e}")
+        excel_name = None
 
     return {
         'run_id': run_id,
         'symbol': symbol, 'breakout_type': breakout_type, 'lookback': int(lookback),
-        'max_positions': n,
+        'max_positions': n, 'vwap_breach': vwap_breach, 'roll': bool(roll),
+        'exit_days_before': exit_days_before,
         'trades': int(len(df_trades)),
         'start_date': str(win_start), 'end_date': str(win_end),
         'duration_sec': round(duration, 1),
         'trades_file': trades_name, 'metrics_file': perf_name,
+        'excel_file': excel_name,
+    }
+
+
+def _contract_slug(name):
+    """Filesystem-safe slug for an expiry_symbol (may contain spaces / '!')."""
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', str(name)).strip('_') or 'unknown'
+
+
+def write_contract_trades(df_trades, symbol, results_dir=RESULTS_DIR):
+    """Persist trades split per contract under
+    results/<PRODUCT>/<expiry_symbol>/<PRODUCT>_<expiry_symbol>_trades.csv.
+
+    In roll mode each trade carries its `contract` (expiry_symbol); otherwise the
+    whole set is filed under the symbol. Returns the list of relative paths
+    written (used by the API so the webpage can link/expose them)."""
+    if df_trades is None or df_trades.empty:
+        return []
+    root = str(symbol).split('.')[0]
+    if 'contract' in df_trades.columns:
+        groups = list(df_trades.groupby('contract'))
+    else:
+        groups = [(symbol, df_trades)]
+    written = []
+    for contract, g in groups:
+        slug = _contract_slug(contract)
+        d = os.path.join(results_dir, root, slug)
+        os.makedirs(d, exist_ok=True)
+        fname = f"{root}_{slug}_trades.csv"
+        g.to_csv(os.path.join(d, fname), index=False)
+        written.append(f"{root}/{slug}/{fname}")
+    return written
+
+
+def read_product_result(symbol, results_dir=RESULTS_DIR):
+    """Load a product's STORED trades from results/<PRODUCT>/<contract>/*.csv and
+    return the same shape as run_backtest_inmemory (trades + metrics) so the
+    webpage can display them instantly without recomputing or waiting on a run
+    lock. Returns None when nothing is stored for the product yet."""
+    import glob
+    import calculate_financial_metrics
+    root = str(symbol).split('.')[0]
+    files = sorted(glob.glob(os.path.join(results_dir, root, '*', '*_trades.csv')))
+    parts = []
+    for f in files:
+        try:
+            d = pd.read_csv(f)
+            if not d.empty:
+                parts.append(d)
+        except Exception:
+            continue
+    if not parts:
+        return None
+    df = pd.concat(parts, ignore_index=True)
+    if 'entry_time' in df.columns:
+        df = df.sort_values('entry_time').reset_index(drop=True)
+        et = pd.to_datetime(df['entry_time'], errors='coerce')
+        win_start = et.min().strftime('%Y-%m-%d') if et.notna().any() else ''
+        win_end = et.max().strftime('%Y-%m-%d') if et.notna().any() else ''
+    else:
+        win_start = win_end = ''
+    metrics = calculate_financial_metrics.calculate_financial_performance_df(
+        df, symbol, 'stored', win_start or '2000-01-01', win_end or '2000-01-02') or {}
+    trade_rows = json.loads(df.fillna('').to_json(orient='records'))
+    return {
+        'symbol': symbol, 'breakout_type': 'stored', 'strategy': 'stored',
+        'stored': True, 'trades': int(len(trade_rows)),
+        'start_date': str(win_start), 'end_date': str(win_end),
+        'metrics': metrics, 'trade_rows': trade_rows,
+    }
+
+
+def read_all_summaries(results_dir=RESULTS_DIR):
+    """Per-product summary rows (symbol, trades, metrics) read from the stored
+    per-contract CSVs — for the all-products comparison table when nothing is in
+    memory (e.g. after a server restart)."""
+    rows = []
+    if not os.path.isdir(results_dir):
+        return rows
+    for root in sorted(os.listdir(results_dir)):
+        if not os.path.isdir(os.path.join(results_dir, root)):
+            continue
+        res = read_product_result(f'{root}.c.0', results_dir)
+        if not res:
+            continue
+        rows.append({'symbol': f'{root}.c.0', 'strategy': 'stored',
+                     'trades': res['trades'], 'start_date': res['start_date'],
+                     'end_date': res['end_date'], 'metrics': res['metrics']})
+    return rows
+
+
+def run_backtest_inmemory(symbol, breakout_type='max_unlimited', start_date=None, end_date=None,
+                          lookback=3, max_positions=None, vwap_breach='high',
+                          roll=False, blackout_days=3, exit_days_before=0, roll_carry=False,
+                          save_dir=RESULTS_DIR):
+    """Run a backtest and return the full result in memory — NOTHING is written
+    to disk. Returns a JSON-serializable dict:
+
+        {symbol, strategy, lookback, max_positions, vwap_breach, roll,
+         exit_days_before, trades (count), start_date, end_date, duration_sec,
+         metrics (financial-performance dict), trade_rows (list of trade dicts)}
+
+    This is the data path the visualizer uses: compute on demand, serve as JSON,
+    store no files. Mirrors run_and_save's logic without the CSV/Excel/manifest.
+    """
+    import calculate_financial_metrics
+
+    vwap_breach = 'close' if str(vwap_breach).lower() == 'close' else 'high'
+    exit_days_before = max(0, int(exit_days_before or 0))
+
+    if breakout_type == 'max_n':
+        npos = int(max_positions) if max_positions else 0
+        if npos < 1:
+            raise ValueError("breakout_type 'max_n' requires max_positions >= 1")
+    else:
+        npos = 1 if breakout_type == 'max_one' else None
+
+    t0 = time.time()
+    if roll:
+        root = str(symbol).split('.')[0]
+        df_trades = run_backtest_rolled(root, breakout_type=breakout_type, lookback=lookback,
+                                        max_positions=max_positions, vwap_breach=vwap_breach,
+                                        blackout_days=blackout_days, exit_days_before=exit_days_before,
+                                        roll_carry=roll_carry)
+        if not df_trades.empty:
+            et = pd.to_datetime(df_trades['entry_time'])
+            win_start, win_end = et.min().strftime('%Y-%m-%d'), et.max().strftime('%Y-%m-%d')
+        else:
+            win_start = win_end = ''
+    else:
+        daily_file = os.path.join(BASE_DIR, f"{symbol}_daily.csv")
+        if not os.path.exists(daily_file):
+            raise FileNotFoundError(f"{daily_file} not found. Run aggregate_zl_data.py first.")
+        df_daily = pd.read_csv(daily_file).sort_values('trading_day').reset_index(drop=True)
+        if start_date:
+            idx = df_daily.index[df_daily['trading_day'] >= str(start_date)]
+            if len(idx):
+                df_daily = df_daily.iloc[max(0, idx[0] - lookback):].reset_index(drop=True)
+        if end_date:
+            df_daily = df_daily[df_daily['trading_day'] <= str(end_date)].reset_index(drop=True)
+        win_start = df_daily['trading_day'].min() if not df_daily.empty else ''
+        win_end = df_daily['trading_day'].max() if not df_daily.empty else ''
+        df_trades = run_backtest(df_daily, symbol, breakout_type=breakout_type,
+                                 lookback=lookback, max_positions=max_positions, vwap_breach=vwap_breach)
+    duration = time.time() - t0
+
+    metrics = calculate_financial_metrics.calculate_financial_performance_df(
+        df_trades, symbol, breakout_type, win_start or '2000-01-01', win_end or '2000-01-02') or {}
+
+    # Persist trades split per product/contract (results/<PRODUCT>/<expiry>/...csv)
+    # while still returning everything in memory for the live display.
+    files = write_contract_trades(df_trades, symbol, save_dir) if save_dir else []
+
+    # JSON-safe trade rows: blanks for missing values (mirrors the old CSV the
+    # webpage used to parse), and numpy types coerced to plain Python via to_json.
+    if df_trades.empty:
+        trade_rows = []
+    else:
+        trade_rows = json.loads(df_trades.fillna('').to_json(orient='records'))
+
+    return {
+        'symbol': symbol, 'breakout_type': breakout_type, 'strategy': breakout_type,
+        'lookback': int(lookback), 'max_positions': npos, 'vwap_breach': vwap_breach,
+        'roll': bool(roll), 'exit_days_before': exit_days_before,
+        'roll_carry': bool(roll_carry),
+        'trades': int(len(trade_rows)),
+        'start_date': str(win_start), 'end_date': str(win_end),
+        'duration_sec': round(duration, 1),
+        'metrics': metrics, 'trade_rows': trade_rows, 'files': files,
     }
 
 

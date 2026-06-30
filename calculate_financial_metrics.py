@@ -5,12 +5,24 @@ import os
 import asset_config
 
 def calculate_financial_performance(trades_file, symbol, strategy_name, start_date, end_date):
+    """File-based wrapper: read a trades CSV and compute the performance dict."""
     if not os.path.exists(trades_file):
         return None
-
     df = pd.read_csv(trades_file)
-    if df.empty:
+    return calculate_financial_performance_df(df, symbol, strategy_name, start_date, end_date)
+
+
+def calculate_financial_performance_df(df, symbol, strategy_name, start_date, end_date):
+    """Compute the performance dict straight from a trades DataFrame (no file I/O).
+
+    Used by the in-memory backtest path so results can be served to the
+    visualizer without ever writing a CSV to disk."""
+    if df is None or df.empty:
         return None
+    # Work on a copy — callers (e.g. the in-memory backtest) reuse this DataFrame
+    # for the trade rows they serve/export, so we must not add our intermediate
+    # USD/drawdown columns to it.
+    df = df.copy()
 
     # Per-symbol contract point value (dollars per 1.00 price move). Resolved
     # from asset_config (e.g. ZL=$600, ES=$50, GC=$100, CL=$1000, 6E=$125000).

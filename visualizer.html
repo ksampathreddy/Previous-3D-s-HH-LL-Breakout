@@ -236,7 +236,7 @@
                 <label for="bt-entries">Entries</label>
                 <select id="bt-entries" title="Max number of concurrent entries (open positions). N = up to N at once; Unlimited = no cap.">
                     <option value="1">1</option>
-                    <option value="2" selected>2</option>
+                    <option value="2">2</option>
                     <option value="3">3</option>
                     <option value="4">4</option>
                     <option value="5">5</option>
@@ -245,12 +245,33 @@
                     <option value="8">8</option>
                     <option value="9">9</option>
                     <option value="10">10</option>
-                    <option value="0">Unlimited</option>
+                    <option value="0" selected>Unlimited</option>
                 </select>
             </div>
             <div class="control-group">
                 <label for="bt-lookback">Prev days</label>
                 <input type="number" id="bt-lookback" min="1" max="60" value="3" style="width:60px;" title="How many previous trading days' highs &amp; lows define the breakout trigger and stop levels (the bias).">
+            </div>
+            <div class="control-group">
+                <label for="bt-vwap-breach">VWAP breach</label>
+                <select id="bt-vwap-breach" title="How the VWAP-breach entry is confirmed. Min High/Low: breach intrabar (high/low crosses VWAP), fills same minute. Min Close: breach confirmed by the candle close, fills on the next minute.">
+                    <option value="high" selected>Min High/Low</option>
+                    <option value="close">Min Close (next bar)</option>
+                </select>
+            </div>
+            <div class="control-group">
+                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="Roll-aware strategy: trade contract-by-contract, force-close before each contract's official close (First Notice Day for physically-delivered products, else last trade), with a 3-day entry blackout and per-contract levels. OFF = the old continuous-series backtest. This changes the RESULTS (it re-runs the strategy), unlike the chart-only 'Contract shifts' lines.">
+                    <input type="checkbox" id="bt-roll" checked> Roll-aware
+                </label>
+            </div>
+            <div class="control-group">
+                <label for="bt-exit-days">Exit before close</label>
+                <input type="number" id="bt-exit-days" min="0" max="30" value="1" style="width:60px;" title="Roll-aware only: force-close ALL open positions this many BUSINESS DAYS before each contract's official close (First Notice Day for physically-delivered products, else Last Trade Day) to avoid taking delivery. 0 = close on the official date itself; 1 = one business day before, etc.">
+            </div>
+            <div class="control-group">
+                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="Position-carry rollover: when a position is force-closed at the roll, immediately RE-OPEN the same-bias position in the NEXT contract (at its open on the roll date), with the stop-loss computed on that next contract. OFF = the position is simply closed and the next contract starts flat from its own signals.">
+                    <input type="checkbox" id="bt-roll-carry"> Carry position on roll
+                </label>
             </div>
             <div class="control-group">
                 <label for="eq-capital">Start capital</label>
@@ -317,10 +338,10 @@
                 <div class="metric-card"><span class="metric-label">Sharpe Ratio</span><span class="metric-value" id="metric-sharpe">0.00</span></div>
             </div>
             <div class="trades-panel">
-                <div class="panel-header"><span class="panel-title">Trades List</span><span class="panel-title" id="trades-count" style="color:var(--text-muted);font-weight:400;"></span></div>
+                <div class="panel-header"><span class="panel-title">Trades List</span><span class="panel-title" id="trades-count" style="color:var(--text-muted);font-weight:400;"></span><a id="excel-dl" href="#" style="display:none;margin-left:auto;font-size:12px;color:var(--accent-green);text-decoration:none;" title="Download this run's Excel workbook (Trades + Performance sheets), generated on the fly — nothing is saved to the folder">⬇ Excel</a><a id="csv-dl" href="#" style="display:none;margin-left:8px;font-size:12px;color:var(--accent-green);text-decoration:none;" title="Download this run's trades as CSV, generated on the fly — nothing is saved to the folder">⬇ CSV</a></div>
                 <div class="trades-list-container">
                     <table class="trades-table" id="trades-table">
-                        <thead><tr><th>Entry Time</th><th>Type</th><th>Entry</th><th>Exit</th><th>PnL ($)</th></tr></thead>
+                        <thead><tr><th>Entry Time</th><th>Contract</th><th>Type</th><th>Entry</th><th>Exit</th><th>Exit Reason</th><th>PnL ($)</th></tr></thead>
                         <tbody id="trades-tbody"></tbody>
                     </table>
                 </div>
@@ -333,6 +354,7 @@
                 <div id="results-title"></div>
                 <div id="results-table-wrap"></div>
             </div>
+            <div id="contract-scope" style="display:none;align-items:center;gap:10px;padding:4px 8px;white-space:nowrap;border-bottom:1px solid var(--border-color);background:var(--panel-bg,#0d1117);font-size:12px;"></div>
             <div id="price-chart-wrapper">
                 <div class="chart-title" id="price-chart-title">Price</div>
                 <div id="indicator-legend" style="display:none;"></div>
@@ -354,6 +376,8 @@
 
         let currentCandles = [];        // candles for current view (with indicators)
         let candleByTime = new Map();   // time(sec) -> candle
+        let currentRolls = [];          // contract-shift points {time, contract, is_first}
+        let showRolls = true;           // draw TradingView-style contract-shift lines
         let currentBucket = 86400;      // seconds per bar of current timeframe
         let dataMin = null, dataMax = null;
 
@@ -361,14 +385,24 @@
         let performanceMetrics = {};
 
         const ALL_SYMBOL = '__ALL__';   // Symbol dropdown value for the all-products view
+        const SYMBOL_LABELS = {};       // real symbol ('GC.c.0') -> display label ('COMEX_GC')
+        const labelFor = (sym) => SYMBOL_LABELS[sym] || String(sym).replace('.c.0', '');
         let currentSymbol = ALL_SYMBOL;
         let currentStrategy = 'max_unlimited';   // derived from the Entries input
         let currentMaxPos = null;                // N for max_n (null = unlimited)
+        let currentVwapBreach = 'high';          // VWAP-breach entry mode: 'high' | 'close'
+        let currentRoll = true;                  // roll-aware strategy (per-contract) vs continuous
+        let currentExitDays = 1;                 // force-close N business days before each contract's official close
+        let currentRollCarry = false;            // re-open same-bias position in the next contract at the roll
         let currentTf = '1d';
         let centerSec = null;           // chart center time for navigation
         let selectedSec = null;         // user-picked "Go to" time, highlighted on chart
-        let runsList = [];              // saved runs for current symbol/strategy
-        let currentRun = null;          // selected run record (from manifest)
+        let runsList = [];              // (legacy, unused) saved runs list
+        let currentRun = null;          // (legacy, unused) selected run record
+        let currentResult = null;       // last computed backtest (in memory, no files)
+        let currentContract = null;     // selected contract (expiry_symbol); null = All (continuous)
+        let contractsList = [];         // product's contracts for the selector bar
+        let scheduleList = [];          // per-contract FND + force-close dates (delivery-avoidance lines)
         let currentLookback = 3;        // prev-days lookback used for chart indicators
 
         // Approximate seconds per timeframe — used for window sizing and intraday
@@ -489,6 +523,14 @@
                 lineColor: '#58a6ff', lineWidth: 2,
             });
 
+            // Overlay layer for contract-shift vertical lines (drawn over the canvas).
+            const rollOverlay = document.createElement('div');
+            rollOverlay.id = 'roll-overlay';
+            rollOverlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:3;';
+            priceWrapper.appendChild(rollOverlay);
+            // Redraw the lines whenever the chart is panned/zoomed.
+            priceChart.timeScale().subscribeVisibleTimeRangeChange(() => renderRollLines());
+
             priceChart.subscribeCrosshairMove(param => updateLegend(param));
             // Strictly hover-only: hide the OHLC legend whenever the cursor leaves the chart.
             priceWrapper.addEventListener('mouseleave', () => {
@@ -498,6 +540,7 @@
             window.addEventListener('resize', () => {
                 priceChart.resize(priceWrapper.clientWidth, priceWrapper.clientHeight);
                 equityChart.resize(equityWrapper.clientWidth, equityWrapper.clientHeight);
+                renderRollLines();
             });
         }
 
@@ -514,7 +557,7 @@
             const tfSec = TF_SEC[currentTf] || currentBucket;
             let posState = '<span class="chip off">FLAT</span>';
             let evt = '';
-            for (const tr of tradesData) {
+            for (const tr of visibleTrades()) {
                 const eSec = isoToSec(tr.entry_time), xSec = isoToSec(tr.exit_time);
                 if (eSec === null) continue;
                 const active = (eSec < t + tfSec) && (xSec === null || xSec >= t);
@@ -581,6 +624,13 @@
             if (el) el.style.display = _loadingDepth > 0 ? 'flex' : 'none';
         }
 
+        // Trades visible given the contract selector: All (null) -> every trade;
+        // a contract -> only that contract's trades. Drives chart/table/equity.
+        function visibleTrades() {
+            if (!currentContract) return tradesData;
+            return tradesData.filter(t => String(t.contract) === String(currentContract));
+        }
+
         async function loadCandles() {
             showLoading(true);
             try {
@@ -588,6 +638,8 @@
                 const params = new URLSearchParams({ symbol: currentSymbol, tf: currentTf, lookback: currentLookback });
                 if (start) params.set('start', start);
                 if (end) params.set('end', end);
+                // When a contract is selected, load THAT contract's own bars.
+                if (currentContract) params.set('contract', currentContract);
 
                 const res = await fetch(`/api/candles?${params.toString()}`, { cache: 'no-store' });
                 const data = await res.json();
@@ -596,14 +648,56 @@
                 dataMin = data.data_min; dataMax = data.data_max;
                 currentBucket = data.bucket_seconds || TF_SEC[currentTf];
                 currentCandles = data.candles || [];
+                currentRolls = data.rolls || [];
                 candleByTime = new Map(currentCandles.map(c => [c.time, c]));
 
                 renderCandles();
+                const scope = currentContract ? `contract ${currentContract}` : 'all contracts';
                 document.getElementById('price-chart-title').innerText =
-                    `${currentSymbol} · ${currentTf.toUpperCase()} · ${currentCandles.length} bars (entry: VWAP breach, gap-aware fills)`;
+                    `${labelFor(currentSymbol)} · ${scope} · ${currentTf.toUpperCase()} · ${currentCandles.length} bars`;
             } finally {
                 showLoading(false);
             }
+        }
+
+        // ---------- Contract navigation ----------
+        // No selector bar: the contract labels drawn ON the chart at each roll are
+        // the buttons. We just load the roll schedule (for the FND/Close + roll
+        // lines) and reset to the all-contracts overview.
+        async function loadContracts() {
+            currentContract = null;
+            if (currentSymbol === ALL_SYMBOL) { renderContractScope(); return; }
+            // Roll schedule: FND + force-close dates per contract (for the chart lines).
+            try {
+                const sres = await fetch(`/api/schedule?symbol=${encodeURIComponent(currentSymbol)}&exit_days=${currentExitDays}`, { cache: 'no-store' });
+                scheduleList = (await sres.json()).schedule || [];
+            } catch (e) { scheduleList = []; }
+            renderContractScope();
+        }
+
+        // Small scope bar: only shown when a single contract is selected, with a
+        // "back to all contracts" link (there is no selector bar / "All" button).
+        function renderContractScope() {
+            const el = document.getElementById('contract-scope');
+            if (!el) return;
+            if (!currentContract || currentSymbol === ALL_SYMBOL) { el.style.display = 'none'; return; }
+            el.style.display = 'flex';
+            el.innerHTML = `<span style="color:var(--text-muted);">Viewing contract</span>`
+                + `<b style="color:var(--accent-green);">${currentContract}</b>`
+                + `<a id="back-all" href="#" style="margin-left:auto;color:var(--accent-yellow);text-decoration:none;">⟵ All contracts</a>`;
+            el.querySelector('#back-all').addEventListener('click', (e) => { e.preventDefault(); selectContract(null); });
+        }
+
+        // Switch the chart to a contract's own bars (or back to All). Trades are
+        // already in memory with their `contract` tag, so we just refilter + reload
+        // candles — no recompute needed. Triggered by clicking a contract label on
+        // the chart, or the "All contracts" back link.
+        async function selectContract(name) {
+            currentContract = name || null;
+            renderContractScope();
+            centerSec = null;                 // let the new series fit its own range
+            renderCurrentResult(false);       // refilter table/equity/summary to this contract
+            await loadCandles();              // load that contract's candles + markers
         }
 
         function renderCandles() {
@@ -625,12 +719,78 @@
 
             buildMarkers();
             try { priceChart.timeScale().fitContent(); } catch (e) {}
+            renderRollLines();
+        }
+
+        // ---------- Contract-shift indicators (TradingView-style) ----------
+        // Draw a vertical dashed line + contract label at each roll point, using an
+        // absolute overlay positioned via the time scale's pixel mapping.
+        function renderRollLines() {
+            const overlay = document.getElementById('roll-overlay');
+            if (!overlay) return;
+            overlay.innerHTML = '';
+            if (!currentCandles.length) return;
+            const firstT = currentCandles[0].time, lastT = currentCandles[currentCandles.length - 1].time;
+            const ts = priceChart.timeScale();
+
+            // Contract-shift dividers (toggle via "Contract shifts").
+            if (showRolls && currentRolls.length) {
+                for (const r of currentRolls) {
+                    if (r.is_first) continue;             // window-start contract isn't a roll
+                    const t = snapEventToCandle(r.time);
+                    if (t === null || t < firstT || t > lastT) continue;
+                    const x = ts.timeToCoordinate(t);
+                    if (x === null) continue;
+                    const line = document.createElement('div');
+                    line.style.cssText = `position:absolute;top:0;bottom:0;left:${x}px;width:0;border-left:1px dashed #f0883e;opacity:0.7;`;
+                    overlay.appendChild(line);
+                    // The contract code is a clickable button → open that contract.
+                    const lab = document.createElement('div');
+                    lab.textContent = r.contract;
+                    lab.title = `Open contract ${r.contract}`;
+                    lab.style.cssText = `position:absolute;top:2px;left:${x + 3}px;font-size:10px;color:#f0883e;`
+                        + `background:rgba(13,17,23,0.75);padding:0 4px;border-radius:2px;white-space:nowrap;`
+                        + `cursor:pointer;pointer-events:auto;border:1px solid #f0883e;`;
+                    lab.addEventListener('click', () => selectContract(r.contract));
+                    lab.addEventListener('mouseenter', () => { lab.style.background = '#f0883e'; lab.style.color = '#0d1117'; });
+                    lab.addEventListener('mouseleave', () => { lab.style.background = 'rgba(13,17,23,0.75)'; lab.style.color = '#f0883e'; });
+                    overlay.appendChild(lab);
+                }
+            }
+
+            // FND (red) + force-close (green) lines per contract — always shown so
+            // the delivery-avoidance close is visible. Labeled when a single
+            // contract is selected; thin/unlabeled across the all-contracts view.
+            const drawVline = (iso, color, label) => {
+                const sec = isoToSec(iso);
+                if (sec === null) return;
+                const t = snapEventToCandle(sec);
+                if (t === null || t < firstT || t > lastT) return;
+                const x = ts.timeToCoordinate(t);
+                if (x === null) return;
+                const line = document.createElement('div');
+                line.style.cssText = `position:absolute;top:0;bottom:0;left:${x}px;width:0;border-left:1px solid ${color};opacity:${label ? 0.95 : 0.5};`;
+                overlay.appendChild(line);
+                if (label) {
+                    const lab = document.createElement('div');
+                    lab.textContent = label;
+                    lab.style.cssText = `position:absolute;bottom:2px;left:${x + 3}px;font-size:10px;color:${color};`
+                        + `background:rgba(13,17,23,0.85);padding:0 3px;border-radius:2px;white-space:nowrap;`;
+                    overlay.appendChild(lab);
+                }
+            };
+            for (const s of scheduleList) {
+                if (currentContract && s.contract !== currentContract) continue;
+                const labeled = !!currentContract;
+                drawVline(s.fnd, '#f85149', labeled ? `FND ${String(s.fnd).slice(0, 10)}` : '');
+                drawVline(s.force_close, '#3fb950', labeled ? `Close ${String(s.force_close).slice(0, 10)}` : '');
+            }
         }
 
         function buildMarkers() {
             if (!currentCandles.length) { candlestickSeries.setMarkers([]); return; }
             const markers = [];
-            tradesData.forEach(trade => {
+            visibleTrades().forEach(trade => {
                 const isLong = trade.position === 'Long';
                 const profitUSD = trade.profit * MULT;
                 const eSec = isoToSec(trade.entry_time);
@@ -668,53 +828,58 @@
             candlestickSeries.setMarkers(markers);
         }
 
-        // ---------- Runs (saved backtests) + metrics ----------
-        // Fetch the saved runs for the current symbol/strategy and select the
-        // newest (or a specific run_id). Files are never overwritten on disk, but
-        // the visualization always shows the latest matching run.
-        async function loadRunsList(selectRunId) {
-            showLoading(true);
-            try {
-                const params = new URLSearchParams({ symbol: currentSymbol, strategy: currentStrategy });
-                const res = await fetch(`/api/runs?${params.toString()}`, { cache: 'no-store' });
-                let list = (await res.json()).runs || [];
-                // For max_n, show ONLY the run matching the chosen entry cap N.
-                // (Strict: if none exists, leave it empty so the Entries selector
-                //  doesn't snap back to a different N's run.)
-                if (currentStrategy === 'max_n' && currentMaxPos != null) {
-                    list = list.filter(r => Number(r.max_positions) === currentMaxPos);
-                }
-                runsList = list;
-                currentRun = (selectRunId && runsList.find(r => r.run_id === selectRunId)) || runsList[0] || null;
-                return runsList;
-            } finally {
-                showLoading(false);
+        // ---------- Result rendering (compute-on-demand, in memory) ----------
+        // Results are NOT stored as files. `currentResult` holds the last computed
+        // backtest (trades + metrics) fetched from /api/result; this renders it.
+        function renderCurrentResult(syncControls = true) {
+            const dl = document.getElementById('excel-dl');
+            const dlc = document.getElementById('csv-dl');
+            const hideDl = () => { if (dl) dl.style.display = 'none'; if (dlc) dlc.style.display = 'none'; };
+            if (!currentResult || !Array.isArray(currentResult.trade_rows)) {
+                hideDl();
+                tradesData = []; performanceMetrics = {};
+                updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]);
+                return;
             }
+            tradesData = currentResult.trade_rows.slice().sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
+            performanceMetrics = currentResult.metrics || {};
+
+            // Sync the chart indicators + UI to the computed run's inputs. Skipped
+            // for stored-file results (their exact config isn't known).
+            if (syncControls) {
+                currentLookback = Number(currentResult.lookback) || 3;
+                document.getElementById('bt-lookback').value = currentLookback;
+                currentStrategy = currentResult.strategy || currentStrategy;
+                currentMaxPos = (currentResult.max_positions != null) ? Number(currentResult.max_positions) : null;
+                document.getElementById('bt-entries').value = (currentMaxPos != null) ? currentMaxPos : 0;
+                currentVwapBreach = (currentResult.vwap_breach === 'close') ? 'close' : 'high';
+                document.getElementById('bt-vwap-breach').value = currentVwapBreach;
+                currentRoll = Boolean(currentResult.roll);
+                document.getElementById('bt-roll').checked = currentRoll;
+                currentExitDays = Number(currentResult.exit_days_before || 0);
+                document.getElementById('bt-exit-days').value = currentExitDays;
+                currentRollCarry = Boolean(currentResult.roll_carry);
+                document.getElementById('bt-roll-carry').checked = currentRollCarry;
+            }
+
+            // Downloads are generated on the fly by the server (nothing saved).
+            if (currentResult.trade_rows.length) {
+                if (dl) { dl.href = `/api/export?fmt=xlsx&v=${Date.now()}`; dl.style.display = 'inline'; }
+                if (dlc) { dlc.href = `/api/export?fmt=csv&v=${Date.now()}`; dlc.style.display = 'inline'; }
+            } else { hideDl(); }
+
+            updateSummaryPanel();
+            populateTradesTable();
+            generateEquityCurve();
         }
 
-        // Load the trades + metrics for the currently selected run.
-        async function loadSelectedRun() {
-            showLoading(true);
-            try {
-                if (!currentRun) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
-                const bust = `?v=${Date.now()}`;
-                const res = await fetch(`results/${currentRun.trades_file}${bust}`, { cache: 'no-store' });
-                if (!res.ok) { tradesData = []; performanceMetrics = {}; updateSummaryPanel(); populateTradesTable(); equitySeries.setData([]); return; }
-                tradesData = parseCSV(await res.text()).sort((a, b) => (a.entry_time > b.entry_time ? 1 : -1));
-                performanceMetrics = currentRun.metrics || {};   // embedded in the manifest
-
-                // Sync the chart indicators + UI to this run's lookback and entries.
-                currentLookback = Number(currentRun.lookback) || 3;
-                document.getElementById('bt-lookback').value = currentLookback;
-                currentStrategy = currentRun.strategy || currentStrategy;
-                currentMaxPos = (currentRun.max_positions != null) ? Number(currentRun.max_positions) : null;
-                document.getElementById('bt-entries').value = (currentMaxPos != null) ? currentMaxPos : 0;
-                updateSummaryPanel();
-                populateTradesTable();
-                generateEquityCurve();
-            } finally {
-                showLoading(false);
-            }
+        // Clear the displayed result + prompt to (re)run. Used when the symbol or
+        // any strategy input changes, since results are computed on demand only.
+        function clearResultAndPrompt(msg) {
+            currentResult = null;
+            renderCurrentResult();
+            const st = document.getElementById('run-status');
+            if (st) { st.style.color = 'var(--text-muted)'; st.innerText = msg || 'Click ▶ Run Strategy to compute.'; }
         }
 
         function updateSummaryPanel() {
@@ -736,8 +901,10 @@
         function populateTradesTable() {
             const tbody = document.getElementById('trades-tbody');
             tbody.innerHTML = '';
-            document.getElementById('trades-count').innerText = `${tradesData.length} trades`;
-            tradesData.forEach((trade, idx) => {
+            const rows = visibleTrades();
+            document.getElementById('trades-count').innerText =
+                `${rows.length} trades` + (currentContract ? ` · ${currentContract}` : '');
+            rows.forEach((trade, idx) => {
                 const tr = document.createElement('tr');
                 tr.dataset.idx = idx;
                 const profitUSD = trade.profit * MULT;
@@ -748,11 +915,18 @@
                 const entryGap = isGapFill(trade.entry_price, trade.entry_level);
                 const exitGap = trade.exit_reason === 'SL' && isGapFill(trade.exit_price, trade.sl_price);
                 const gapTag = `<span class="badge gap" title="Gapped through the level — pessimistic fill">GAP</span>`;
+                // ROLL = force-closed before the contract's FND/official day (delivery avoidance).
+                const isRoll = trade.exit_reason === 'ROLL';
+                const reasonBadge = isRoll
+                    ? `<span class="badge" style="background:#f0883e;color:#0d1117;" title="Force-closed before the contract's First Notice Day / official close to avoid delivery">ROLL</span>`
+                    : `<span class="badge" style="background:#30363d;color:#c9d1d9;">${trade.exit_reason || '—'}</span>`;
                 tr.innerHTML = `
                     <td>${entryDisplay}</td>
+                    <td style="color:var(--text-muted);">${trade.contract || '—'}</td>
                     <td>${typeBadge}</td>
                     <td>${n2(trade.entry_price)}${entryGap ? gapTag : ''}</td>
                     <td>${n2(trade.exit_price)}${exitGap ? gapTag : ''}</td>
+                    <td>${reasonBadge}</td>
                     <td class="${profitClass}" style="font-weight: 500;">${pnlText}</td>`;
                 tr.addEventListener('click', () => handleTradeClick(idx, tr));
                 tbody.appendChild(tr);
@@ -762,13 +936,14 @@
         function generateEquityCurve() {
             // Account equity over time: start capital plus realized PnL, accumulated
             // at each trade's exit (UTC day). Begins at the start capital.
-            const sorted = [...tradesData].filter(t => t.exit_time).sort((a, b) => (a.exit_time > b.exit_time ? 1 : -1));
+            const vt = visibleTrades();
+            const sorted = [...vt].filter(t => t.exit_time).sort((a, b) => (a.exit_time > b.exit_time ? 1 : -1));
             let cum = 0;
             const pts = [];
             if (sorted.length) {
                 // Seed the curve at the start capital, anchored on the earliest entry.
                 let firstEntry = null;
-                tradesData.forEach(t => { const s = isoToSec(t.entry_time); if (s !== null && (firstEntry === null || s < firstEntry)) firstEntry = s; });
+                vt.forEach(t => { const s = isoToSec(t.entry_time); if (s !== null && (firstEntry === null || s < firstEntry)) firstEntry = s; });
                 const seedSec = snapToBucket(firstEntry ?? isoToSec(sorted[0].exit_time), 86400);
                 pts.push({ time: seedSec, value: startCapital });
             }
@@ -797,7 +972,8 @@
             if (selectedRow) selectedRow.classList.remove('selected');
             trElement.classList.add('selected');
 
-            const trade = tradesData[idx];
+            const trade = visibleTrades()[idx];
+            if (!trade) return;
             const eSec = isoToSec(trade.entry_time);
             if (eSec === null) return;
 
@@ -838,7 +1014,15 @@
             const n = Math.max(0, Math.floor(Number(document.getElementById('bt-entries').value) || 0));
             if (n <= 0) { currentStrategy = 'max_unlimited'; currentMaxPos = null; }
             else { currentStrategy = 'max_n'; currentMaxPos = n; }
-            return { strategy: currentStrategy, maxpos: currentMaxPos };
+            const vb = document.getElementById('bt-vwap-breach');
+            currentVwapBreach = (vb && vb.value === 'close') ? 'close' : 'high';
+            const rl = document.getElementById('bt-roll');
+            currentRoll = !rl || rl.checked;
+            const ex = document.getElementById('bt-exit-days');
+            currentExitDays = ex ? Math.max(0, Math.floor(Number(ex.value) || 0)) : 0;
+            const rc = document.getElementById('bt-roll-carry');
+            currentRollCarry = !!(rc && rc.checked);
+            return { strategy: currentStrategy, maxpos: currentMaxPos, vwapBreach: currentVwapBreach, roll: currentRoll, exitDays: currentExitDays, rollCarry: currentRollCarry };
         }
 
         // Trigger a backtest run on the backend and poll until it finishes.
@@ -857,6 +1041,10 @@
             if (be) params.set('end', be);
             if (lb) params.set('lookback', lb);
             if (currentStrategy === 'max_n') params.set('max_positions', currentMaxPos);
+            params.set('vwap_breach', currentVwapBreach);
+            params.set('roll', currentRoll ? '1' : '0');
+            params.set('exit_days', currentExitDays);
+            params.set('roll_carry', currentRollCarry ? '1' : '0');
 
             btn.disabled = true;
             status.style.color = 'var(--accent-yellow)';
@@ -864,7 +1052,13 @@
 
             const res = await fetch(`/api/run?${params.toString()}`, { cache: 'no-store' });
             const j = await res.json();
-            if (j.status === 'busy') { status.innerText = 'A run is already in progress…'; }
+            if (j.status === 'busy') {
+                // Another run owns the lock — don't poll/adopt its result (it may be
+                // for different inputs). Bail; the user can re-run once it frees up.
+                status.innerText = 'A run is already in progress — try again in a moment…';
+                btn.disabled = false;
+                return;
+            }
 
             // Poll status until done/error.
             await new Promise(resolve => {
@@ -880,14 +1074,52 @@
                 }, 1500);
             });
 
-            // Refresh the runs list, auto-select the new run, and redraw.
-            const newId = (RUN_STATE_DETAIL && RUN_STATE_DETAIL.run_id) || null;
-            await loadRunsList(newId);
-            await loadSelectedRun();
+            // Fetch the freshly computed result (held in server memory, no files)
+            // and render it; then redraw the chart with trade markers.
+            try {
+                const r = await (await fetch('/api/result', { cache: 'no-store' })).json();
+                currentResult = (r && Array.isArray(r.trade_rows)) ? r : null;
+            } catch (e) { currentResult = null; }
+            // Refresh the FND/Close lines for the exit_days just used so they move too.
+            try {
+                const sres = await fetch(`/api/schedule?symbol=${encodeURIComponent(currentSymbol)}&exit_days=${currentExitDays}`, { cache: 'no-store' });
+                scheduleList = (await sres.json()).schedule || [];
+            } catch (e) { /* keep prior lines */ }
+            renderCurrentResult();
             await loadCandles();
             btn.disabled = false;
         }
         let RUN_STATE_DETAIL = null;
+
+        // Auto-compute on symbol/input change so trades + data appear immediately
+        // (same UX as the previous file-based logic, but computed on demand — no
+        // files). The all-products view stays click-to-run (30 computes).
+        async function autoRun() {
+            if (currentSymbol === ALL_SYMBOL) return;
+            await runStrategy();
+        }
+
+        // Display a product's STORED trades from disk (instant, never blocked by a
+        // running backtest). Falls back to a prompt if nothing is stored yet.
+        async function loadStoredResult() {
+            if (currentSymbol === ALL_SYMBOL) return;
+            try {
+                const r = await (await fetch(`/api/result_files?symbol=${encodeURIComponent(currentSymbol)}`, { cache: 'no-store' })).json();
+                currentResult = (r && Array.isArray(r.trade_rows) && r.trade_rows.length) ? r : null;
+            } catch (e) { currentResult = null; }
+            renderCurrentResult(false);                 // don't clobber the input controls
+            await loadCandles();
+            const st = document.getElementById('run-status');
+            if (st) {
+                if (currentResult) {
+                    st.style.color = 'var(--text-muted)';
+                    st.innerText = `Showing stored trades (${currentResult.trades}). ▶ Run Strategy to recompute.`;
+                } else {
+                    st.style.color = 'var(--text-muted)';
+                    st.innerText = 'No stored trades — ▶ Run Strategy to compute.';
+                }
+            }
+        }
 
         // Apply the CURRENT inputs (entries, lookback, dates) to every product.
         async function runAllProducts() {
@@ -903,9 +1135,15 @@
             if (be) params.set('end', be);
             if (lb) params.set('lookback', lb);
             if (currentStrategy === 'max_n') params.set('max_positions', currentMaxPos);
+            params.set('vwap_breach', currentVwapBreach);
+            params.set('roll', currentRoll ? '1' : '0');
+            params.set('exit_days', currentExitDays);
+            params.set('roll_carry', currentRollCarry ? '1' : '0');
 
             const entriesTxt = currentMaxPos == null ? 'unlimited' : currentMaxPos;
-            const desc = `entries=${entriesTxt}, prev days=${lb || 3}` + (bs || be ? `, ${bs || '…'}→${be || '…'}` : '');
+            const breachTxt = currentVwapBreach === 'close' ? 'close' : 'high/low';
+            const exitTxt = currentRoll ? `, exit ${currentExitDays}d before close` : '';
+            const desc = `entries=${entriesTxt}, prev days=${lb || 3}, VWAP breach=${breachTxt}, roll=${currentRoll ? 'on' : 'off'}${exitTxt}` + (bs || be ? `, ${bs || '…'}→${be || '…'}` : '');
             if (!confirm(`Run on ALL products with: ${desc}?\nThis runs every symbol and may take a few minutes.`)) return;
 
             btn.disabled = true;
@@ -959,15 +1197,9 @@
             try {
                 updateStrategyFromEntries();
                 const lb = Math.max(1, Number(document.getElementById('bt-lookback').value) || 3);
-                const all = ((await (await fetch('/api/runs', { cache: 'no-store' })).json()).runs) || [];
-                const bySym = {};
-                for (const r of all) {                       // runs are newest-first
-                    if (r.strategy !== currentStrategy) continue;
-                    if (Number(r.lookback) !== lb) continue;
-                    if (currentStrategy === 'max_n' && Number(r.max_positions) !== currentMaxPos) continue;
-                    if (!bySym[r.symbol]) bySym[r.symbol] = r;
-                }
-                renderResultsTable(Object.values(bySym), lb);
+                // The last all-products compute lives in server memory (no files).
+                const rows = ((await (await fetch('/api/result_all', { cache: 'no-store' })).json()).rows) || [];
+                renderResultsTable(rows, lb);
             } finally { showLoading(false); }
         }
 
@@ -977,7 +1209,7 @@
             const entriesTxt = currentMaxPos == null ? 'unlimited' : currentMaxPos;
             title.innerHTML = `All products &nbsp;<small>entries = ${entriesTxt}, prev days = ${lb} · ${runs.length} products · click a row to open its chart</small>`;
             if (!runs.length) {
-                wrap.innerHTML = `<div style="padding:20px;color:var(--text-muted);">No saved results for these settings yet. Set <b>Entries</b> and <b>Prev days</b>, then click <b>▶ Run Strategy</b> to run all products.</div>`;
+                wrap.innerHTML = `<div style="padding:20px;color:var(--text-muted);">No results in memory yet (nothing is stored on disk). Set your inputs, then click <b>▶ Run Strategy</b> to compute all products on demand.</div>`;
                 return;
             }
             const rows = runs.map(r => {
@@ -997,7 +1229,7 @@
             for (const x of rows) {
                 const cls = (x.pnl ?? 0) >= 0 ? 'positive' : 'negative';
                 h += `<tr data-sym="${x.sym}">
-                    <td>${x.sym}</td><td>${cell(x.trades)}</td><td>${cell(x.win)}</td><td>${cell(x.pf)}</td>
+                    <td>${labelFor(x.sym)}</td><td>${cell(x.trades)}</td><td>${cell(x.win)}</td><td>${cell(x.pf)}</td>
                     <td class="${cls}">${money(x.pnl)}</td><td>${money(x.dd)}</td><td>${cell(x.sh)}</td><td>${cell(x.dur)}</td></tr>`;
             }
             h += '</tbody></table>';
@@ -1031,29 +1263,30 @@
             document.getElementById('symbol-select').addEventListener('change', async (e) => {
                 currentSymbol = e.target.value;
                 if (currentSymbol === ALL_SYMBOL) {     // all-products results table
+                    document.getElementById('contract-scope').style.display = 'none';
                     showResultsView(true);
                     await loadAllResults();
                     return;
                 }
                 showResultsView(false);                 // single-symbol chart view
                 await loadPointValue();
-                await loadRunsList();
-                await loadSelectedRun();
-                await loadCandles();
+                await loadContracts();                  // load roll schedule for chart lines
+                await loadStoredResult();               // show stored trades instantly (loads candles)
             });
-            document.getElementById('bt-entries').addEventListener('change', async () => {
+            // Any input change invalidates the displayed result (nothing is stored) —
+            // recompute on demand so trades/data refresh automatically.
+            const onInputChanged = async () => {
                 updateStrategyFromEntries();
-                if (currentSymbol === ALL_SYMBOL) { await loadAllResults(); return; }
-                await loadRunsList();
-                await loadSelectedRun();
-                // If no saved run exists for the chosen entries, prompt to run it.
-                const st = document.getElementById('run-status');
-                if (!currentRun) {
-                    const e = (currentMaxPos == null) ? 'unlimited' : currentMaxPos;
-                    st.style.color = 'var(--text-muted)';
-                    st.innerText = `No saved run for entries=${e} — click ▶ Run Strategy.`;
-                }
-            });
+                // All-products view: the comparison table is computed, not stored —
+                // re-run every product with the new settings (confirms first).
+                if (currentSymbol === ALL_SYMBOL) { await runAllProducts(); return; }
+                await autoRun();
+            };
+            document.getElementById('bt-entries').addEventListener('change', onInputChanged);
+            document.getElementById('bt-roll').addEventListener('change', onInputChanged);
+            document.getElementById('bt-vwap-breach').addEventListener('change', onInputChanged);
+            document.getElementById('bt-exit-days').addEventListener('change', onInputChanged);
+            document.getElementById('bt-roll-carry').addEventListener('change', onInputChanged);
             document.getElementById('tf-select').addEventListener('change', (e) => setTimeframe(e.target.value));
             document.getElementById('cal-btn').addEventListener('click', () => {
                 const dt = document.getElementById('goto-dt');
@@ -1065,7 +1298,8 @@
                 // Live-preview the chart indicators at the chosen lookback.
                 currentLookback = Math.max(1, Number(e.target.value) || 3);
                 if (currentSymbol === ALL_SYMBOL) { loadAllResults(); return; }
-                loadCandles();
+                // Lookback changes the strategy too — refresh candles then recompute.
+                loadCandles().then(autoRun);
             });
             document.getElementById('eq-capital').addEventListener('change', (e) => {
                 // Redraw the equity curve from the new starting capital (no re-run needed).
@@ -1094,12 +1328,18 @@
         async function loadSymbols() {
             try {
                 const res = await fetch('/api/symbols', { cache: 'no-store' });
-                const syms = (await res.json()).symbols || [];
-                if (!syms.length) return;
+                const j = await res.json();
+                // items: [{symbol:'GC.c.0', label:'COMEX_GC'}]. The dropdown shows the
+                // EXCHANGE_PRODUCT label (no .c.0); the option value stays the real symbol.
+                const items = (j.items && j.items.length) ? j.items
+                              : (j.symbols || []).map(s => ({ symbol: s, label: s }));
+                if (!items.length) return;
+                items.forEach(it => { SYMBOL_LABELS[it.symbol] = it.label; });
+                const syms = items.map(it => it.symbol);
                 const sel = document.getElementById('symbol-select');
                 const prev = currentSymbol;
                 sel.innerHTML = `<option value="${ALL_SYMBOL}">All products</option>`
-                              + syms.map(s => `<option value="${s}">${s}</option>`).join('');
+                              + items.map(it => `<option value="${it.symbol}">${it.label}</option>`).join('');
                 // Default to "All products" unless a specific symbol was already chosen.
                 currentSymbol = (prev === ALL_SYMBOL || syms.includes(prev)) ? prev : ALL_SYMBOL;
                 sel.value = currentSymbol;
@@ -1118,9 +1358,9 @@
                 return;
             }
             await loadPointValue();            // $-per-point for the starting symbol
-            await loadRunsList();              // pick the latest saved run
-            await loadSelectedRun();           // load its trades + metrics
-            await loadCandles();               // full history (daily)
+            await loadContracts();             // contract selector for the product
+            // Show stored trades from disk instantly (also loads candles).
+            await loadStoredResult();
             if (dataMax) {
                 centerSec = isoToSec(dataMax);
                 document.getElementById('goto-dt').value = secToDateInput(centerSec);

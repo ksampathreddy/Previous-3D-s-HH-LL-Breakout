@@ -80,22 +80,55 @@ def get_c0_symbols():
     return [s for s in df['symbol'].tolist() if str(s).endswith('.c.0')]
 
 
-def get_data_range(symbol):
-    """Return (min_ts, max_ts) ISO strings for a symbol's 1m data."""
-    df = _qexec(f"select min(ts) mn, max(ts) mx from futures_1m where symbol = '{symbol}'")
+def _source_where(symbol, contract=None):
+    """SQL predicate selecting the rows for a symbol, or — when `contract`
+    (an expiry_symbol) is given — that one underlying contract's bars, which
+    live across the product's .c.0 ∪ .c.1 continuous series."""
+    if contract:
+        root = str(symbol).split('.')[0]
+        return (f"symbol in ('{root}.c.0', '{root}.c.1') "
+                f"and expiry_symbol = '{contract}'")
+    return f"symbol = '{symbol}'"
+
+
+def get_data_range(symbol, contract=None):
+    """Return (min_ts, max_ts) ISO strings for a symbol's (or contract's) data."""
+    df = _qexec(f"select min(ts) mn, max(ts) mx from futures_1m "
+                f"where {_source_where(symbol, contract)}")
     if df.empty:
         return None, None
     return df.iloc[0]['mn'], df.iloc[0]['mx']
 
 
-def _fetch_candles(symbol, tf, start_iso, end_iso):
+def get_contracts(symbol):
+    """Ordered list of the product's underlying contracts (expiry_symbols) with
+    their data spans — used to render the TradingView-style contract selector."""
+    root = str(symbol).split('.')[0]
+    sql = (f"select expiry_symbol c, min(ts) f, max(ts) l, count() n from futures_1m "
+           f"where symbol in ('{root}.c.0', '{root}.c.1') and expiry_symbol is not null "
+           f"group by expiry_symbol order by f")
+    df = _qexec(sql)
+    if df.empty:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        out.append({'contract': str(r['c']).strip(),
+                    'first': str(r['f']), 'last': str(r['l']),
+                    'bars': int(r['n'])})
+    return out
+
+
+def _fetch_candles(symbol, tf, start_iso, end_iso, contract=None):
     unit, _ = TIMEFRAMES[tf]
-    base = (f"select * from futures_1m where symbol = '{symbol}' "
-            f"and ts >= '{start_iso}' and ts < '{end_iso}'")
+    where = f"{_source_where(symbol, contract)} and ts >= '{start_iso}' and ts < '{end_iso}'"
+    base = f"select * from futures_1m where {where}"
     if unit is None:
-        sql = (f"select ts, open, high, low, close, volume from futures_1m "
-               f"where symbol = '{symbol}' and ts >= '{start_iso}' and ts < '{end_iso}' "
-               f"order by ts")
+        sql = (f"select ts, first(open) open, max(high) high, min(low) low, "
+               f"last(close) close, sum(volume) volume "
+               f"from ({base}) timestamp(ts) sample by 1m align to calendar"
+               if contract else
+               f"select ts, open, high, low, close, volume from futures_1m "
+               f"where {where} order by ts")
     else:
         sql = (f"select ts, first(open) open, max(high) high, min(low) low, "
                f"last(close) close, sum(volume) volume "
@@ -159,13 +192,27 @@ def _add_indicators(df, levels):
     return df
 
 
-def get_candles(symbol, tf='1d', start=None, end=None, lookback=3):
+def _contract_rolls(symbol, start_iso, end_iso):
+    """Contract-shift points within [start, end): each distinct underlying
+    contract (`expiry_symbol`) and the first timestamp it appears at. Used to
+    draw TradingView-style roll markers on the continuous-series chart."""
+    sql = (f"select expiry_symbol, min(ts) f from futures_1m "
+           f"where symbol = '{symbol}' and ts >= '{start_iso}' and ts < '{end_iso}' "
+           f"and expiry_symbol is not null group by expiry_symbol order by f")
+    df = _qexec(sql)
+    if df.empty:
+        return []
+    df['f'] = pd.to_datetime(df['f'], utc=True)
+    return [(row['f'], str(row['expiry_symbol']).strip()) for _, row in df.iterrows()]
+
+
+def get_candles(symbol, tf='1d', start=None, end=None, lookback=3, contract=None):
     if tf not in TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe: {tf}")
 
-    mn, mx = get_data_range(symbol)
+    mn, mx = get_data_range(symbol, contract)
     if mn is None:
-        return {'symbol': symbol, 'tf': tf, 'candles': []}
+        return {'symbol': symbol, 'tf': tf, 'contract': contract, 'candles': []}
 
     # Resolve the time window. Default: full history for daily+ timeframes,
     # otherwise the most recent DEFAULT_BARS worth of time.
@@ -185,9 +232,9 @@ def get_candles(symbol, tf='1d', start=None, end=None, lookback=3):
 
     df = _fetch_candles(symbol, tf,
                         fetch_start.strftime('%Y-%m-%dT%H:%M:%S.000000Z'),
-                        fetch_end.strftime('%Y-%m-%dT%H:%M:%S.000000Z'))
+                        fetch_end.strftime('%Y-%m-%dT%H:%M:%S.000000Z'), contract)
     if df.empty:
-        return {'symbol': symbol, 'tf': tf, 'candles': []}
+        return {'symbol': symbol, 'tf': tf, 'contract': contract, 'candles': []}
 
     levels = _daily_levels(symbol, lookback=lookback)
     df = _add_indicators(df, levels)
@@ -216,9 +263,22 @@ def get_candles(symbol, tf='1d', start=None, end=None, lookback=3):
             'short_signal': bool(r['short_signal']),
         })
 
+    # Contract-shift markers over the displayed window. The first contract at the
+    # window start isn't a roll, so flag only the subsequent boundaries. When a
+    # single contract is selected there are no internal rolls to draw.
+    rolls = []
+    if candles and not contract:
+        win_start = df['ts'].min().strftime('%Y-%m-%dT%H:%M:%S.000000Z')
+        win_end = (df['ts'].max() + pd.Timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S.000000Z')
+        boundaries = _contract_rolls(symbol, win_start, win_end)
+        for i, (ts, cname) in enumerate(boundaries):
+            rolls.append({'time': int(ts.timestamp()), 'contract': cname,
+                          'is_first': i == 0})
+
     return {
-        'symbol': symbol, 'tf': tf,
+        'symbol': symbol, 'tf': tf, 'contract': contract,
         'data_min': str(mn), 'data_max': str(mx),
         'bucket_seconds': TIMEFRAMES[tf][1],
+        'rolls': rolls,
         'candles': candles,
     }
